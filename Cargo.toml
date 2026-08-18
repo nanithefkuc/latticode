@@ -1,0 +1,51 @@
+[package]
+name = "latticode"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "Lattice codes from Constructions A-D: codes, coset formats, and the nested-lattice modem over the AWGN channel."
+repository = "https://github.com/nanithefkuc/latticode"
+readme = "README.md"
+exclude = ["/.github", "/.plans"]
+
+[features]
+# Unstable implementation APIs (stage counters, dispatch counters, scratch
+# types), for benchmarking and downstream experimentation. Not a
+# compatibility promise.
+internals = []
+
+[dependencies]
+# Lattice arithmetic: bases, Gram matrices, exact integer linear algebra,
+# Z_q, nested pairs, named lattices, and the code-free Construction A/D
+# generators. Pinned to the same revision lattice-engine pins, so cargo
+# resolves one copy.
+lattica = { git = "https://github.com/nanithefkuc/lattica", rev = "6178a525a34956af8d6c6eff54347bc76d23936e" }
+# Every lattice-point decision: the Quantizer seam, Construction A decoding
+# through CodeMembership, mod-Lambda shaping, enumerators, BW_16/Leech ML.
+lattice-engine = { git = "https://github.com/nanithefkuc/lattice-engine", rev = "0bddaaba8b86f2e800b3d39797a36c0f2f1629f5" }
+# GF(2)/GF(2^m) code algebra (BitMatrix, structured generators). Local path
+# until gfm publishes a revision; ccrlnc's interim convention.
+gfm = { path = "../gfm" }
+# Field arithmetic for the GF(2^m) -> Z_{2^m} representation maps. Pinned to
+# gfm's own rev so one copy resolves.
+fgf = { git = "https://github.com/nanithefkuc/fgf", rev = "d0e331cec2e6ae5645e529597fa913db467a44cd" }
+
+[lints.rust]
+missing_docs = "deny"
+# `forbid` lives in src/lib.rs so that integration tests may install a
+# counting global allocator, which requires `unsafe impl GlobalAlloc`.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+float_cmp = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
