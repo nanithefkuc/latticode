@@ -570,7 +570,7 @@ fn construction_a_modem_round_trips() {
     let generator = lattice.real_generator();
     let modem: VoronoiCodec<ConstructionA<BinaryCode>> =
         VoronoiCodec::self_similar(lattice.quantizer().clone(), &generator, 2).unwrap();
-    assert!(modem.codebook() == 256);
+    assert_eq!(modem.codebook(), 256);
 
     let mut scratch = ModemScratch::new(8);
     let mut stream = DitherStream::new(0xC0A5, 0).unwrap();
