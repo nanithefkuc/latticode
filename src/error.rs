@@ -96,6 +96,9 @@ pub enum ConfigError {
     /// A dither stream was seeded with zero, the one state the generator
     /// cannot use.
     ZeroSeed,
+    /// The lattice layers rejected a construction; the offending numbers
+    /// are in the wrapped error.
+    Lattice(lattica::error::LatticeError),
 }
 
 impl fmt::Display for ConfigError {
@@ -136,6 +139,7 @@ impl fmt::Display for ConfigError {
             }
             Self::Geometry(err) => write!(f, "bit-matrix geometry rejected: {err}"),
             Self::ZeroSeed => write!(f, "dither seed must be nonzero"),
+            Self::Lattice(err) => write!(f, "lattice construction rejected: {err}"),
         }
     }
 }

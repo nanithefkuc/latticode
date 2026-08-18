@@ -13,6 +13,7 @@
 #![allow(unsafe_code)]
 // Measured quantities narrow between integer types on bounded values.
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+#![allow(clippy::cast_precision_loss)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -118,6 +119,40 @@ fn decode_error_paths_do_not_allocate() {
         assert!(code.decode_costs(&short, &mut out).is_err());
     });
     assert_eq!(count, 0, "the error path allocated {count} times");
+}
+
+#[test]
+fn steady_state_construction_a_decode_allocates_nothing() {
+    use lattice_engine::Quantizer;
+    use latticode::LatticeA;
+
+    let lattice = LatticeA::new(
+        BinaryCode::extended_hamming(3)
+            .unwrap()
+            .with_strategy_exhaustive()
+            .unwrap(),
+    )
+    .unwrap();
+    let n = lattice.code().length();
+    let mut scratch = lattice_engine::Scratch::default();
+    let mut out = vec![0_i64; n];
+    let target: Vec<f64> = (0..n).map(|t| (t % 7) as f64 / 3.0 - 1.0).collect();
+
+    // Warm the scratch's cost tables.
+    lattice
+        .quantizer()
+        .nearest(&target, &mut out, &mut scratch)
+        .unwrap();
+
+    let count = allocations_during(|| {
+        for _ in 0..100 {
+            lattice
+                .quantizer()
+                .nearest(&target, &mut out, &mut scratch)
+                .unwrap();
+        }
+    });
+    assert_eq!(count, 0, "100 lattice decodes allocated {count} times");
 }
 
 #[test]

@@ -42,6 +42,15 @@ families behind the engine's membership seam.
   modulus 2, exact cardinality, membership, and `decode_costs` dispatching
   per strategy. Encode (`encode_into` words, `encode_u128`) implements the
   frozen `u·G` convention.
+- **Construction A.** `LatticeA` pairs a `BinaryCode` with `lattica`'s
+  generator (`construction_a_basis`) and the engine's decoder
+  (`ConstructionA<C>`): Gram matrix, covolume, minimum norm (exact census),
+  and rate, with the maximum-likelihood label forwarded from the strategy.
+- **Gain accounting.** `nominal_coding_gain` computes
+  `γ_c = d²_min / V^(2/n)` from the Gram determinant and `lattica`'s exact
+  census — reproducing Forney's table for `Z^n`, `D_4`, `E_8`, `BW_16`, and
+  the Leech lattice, and proving scale-invariance on Construction A of the
+  `[8,4,4]` code.
 
 ### Not included
 

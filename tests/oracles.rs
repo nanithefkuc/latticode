@@ -6,7 +6,9 @@
 //! and the crate is a differential result, not a tautology.
 
 // Test-support code: the panics are assertion failures against corrupt
-// fixtures, and every function is consumed by the battery below.
+// fixtures, and functions are consumed by the batteries that include this
+// module (not necessarily all of them by each).
+#![allow(dead_code)]
 #![allow(clippy::missing_panics_doc, clippy::must_use_candidate)]
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 
