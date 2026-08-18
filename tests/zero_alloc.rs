@@ -156,6 +156,46 @@ fn steady_state_construction_a_decode_allocates_nothing() {
 }
 
 #[test]
+fn steady_state_modem_encode_decode_allocates_nothing() {
+    use lattica::named::e8_generator;
+    use lattice_engine::e8;
+    use latticode::{DitherStream, ModemScratch, VoronoiCodec};
+
+    let generator = e8_generator();
+    let flat: Vec<f64> = generator.iter().flat_map(|r| r.iter().copied()).collect();
+    let modem = VoronoiCodec::self_similar(e8(), &flat, 4).unwrap();
+    let mut scratch = ModemScratch::new(8);
+    let mut stream = DitherStream::new(0x00A1_10C0, 0).unwrap();
+    let mut dither = [0.0f64; 8];
+    let mut x = [0.0f64; 8];
+    let mut coords = [0i64; 8];
+
+    // Warm every buffer.
+    modem
+        .dither_into(&mut stream, &mut dither, &mut scratch)
+        .unwrap();
+    modem.encode_into(7, &dither, &mut x, &mut scratch).unwrap();
+    modem
+        .decode_into(50.0, &x, &dither, &mut coords, &mut scratch)
+        .unwrap();
+
+    let count = allocations_during(|| {
+        for message in 0..100u128 {
+            modem
+                .dither_into(&mut stream, &mut dither, &mut scratch)
+                .unwrap();
+            modem
+                .encode_into(message, &dither, &mut x, &mut scratch)
+                .unwrap();
+            modem
+                .decode_into(50.0, &x, &dither, &mut coords, &mut scratch)
+                .unwrap();
+        }
+    });
+    assert_eq!(count, 0, "100 modem round trips allocated {count} times");
+}
+
+#[test]
 fn repeated_workload_allocations_are_counted() {
     // The harness itself works: a fresh construction must allocate.
     let count = allocations_during(|| {

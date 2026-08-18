@@ -49,6 +49,18 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  gate:
+    name: release gate (E_8 shaping gain)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/siblings
+      - uses: dtolnay/rust-toolchain@stable
+      # The codec-layer acceptance criterion: the nested E_8 modem must
+      # reproduce the published 0.6539 dB shaping gain of its Voronoi
+      # region. A decode loop that merely runs is not evidence.
+      - run: cargo run --release --example e8_modem
+
   deps:
     name: dependency boundary
     runs-on: ubuntu-latest

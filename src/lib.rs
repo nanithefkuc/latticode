@@ -62,12 +62,16 @@
 
 pub mod account;
 pub mod construction;
+pub mod dither;
 pub mod error;
 pub mod family;
+pub mod modem;
 pub mod wire;
 
 pub use account::{Gains, nominal_coding_gain};
 pub use construction::LatticeA;
+pub use dither::DitherStream;
 pub use error::{CodecError, ConfigError};
 pub use family::{BinaryCode, EXHAUSTIVE_CEILING, EXHAUSTIVE_CEILING_LOG, Strategy};
+pub use modem::{ModemScratch, VoronoiCodec, mmse_alpha};
 pub use wire::{binary_modulus, pack_bits, unpack_bits};
