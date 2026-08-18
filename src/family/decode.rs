@@ -207,7 +207,7 @@ fn position_of(s: u32, information: usize) -> usize {
     if s & s.wrapping_sub(1) == 0 {
         information + s.trailing_zeros() as usize
     } else {
-        (s - 2 - (31 - s.leading_zeros())) as usize
+        (s - 2 - s.ilog2()) as usize
     }
 }
 
