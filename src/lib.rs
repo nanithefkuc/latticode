@@ -35,28 +35,35 @@
 //! # Wire properties
 //!
 //! Two independent implementations of this codec must agree on: the
-//! `GF(2^m) → Z_{2^m}` representation maps, the residue convention
-//! (canonical for membership, centered for coset leaders), the coset
-//! ordering, the Construction D level order, and the dither stream. Each is
-//! specified, frozen, and guarded by fixtures; changing one is a version
-//! break, not a refactor. Decision paths use IEEE-exact operations only
-//! (add, subtract, multiply, compare, round) — no fused multiply-add, no
-//! reassociation — so two peers on different architectures decode a boundary
-//! identically, inheriting the guarantee `lattice-engine` froze for its tie
-//! rules.
+//! `GF(2^m) → Z_{2^m}` representation maps ([`wire`]), the residue
+//! convention (canonical for membership, centered for coset leaders), the
+//! coset ordering, the Construction D level order, and the dither stream.
+//! Each is specified, frozen, and guarded by fixtures; changing one is a
+//! version break, not a refactor. Decision paths use IEEE-exact operations
+//! only (add, subtract, multiply, compare, round) — no fused multiply-add,
+//! no reassociation — so two peers on different architectures decode a
+//! boundary identically, inheriting the guarantee `lattice-engine` froze for
+//! its tie rules.
 //!
 //! Decoded codewords are decisions about noisy inputs, not authenticated
 //! data; FEC supplies no integrity.
 //!
 //! # Status
 //!
-//! Early development. The crate currently ships its error vocabulary and the
-//! dependency boundary; the codec surface lands incrementally, correctness
-//! gated on reproducing published lattice identities and constants (never on
-//! asserting its own output).
+//! Early development. The binary code families — Hamming, extended Hamming,
+//! first-order Reed–Muller, and caller-supplied generators — implement the
+//! engine's [`CodeMembership`](lattice_engine::CodeMembership) seam with
+//! honestly labeled maximum-likelihood and bounded-distance decoders. The
+//! constructions and the modem land incrementally, correctness gated on
+//! reproducing published lattice identities and constants (never on
+//! asserting this crate's own output).
 
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod family;
+pub mod wire;
 
 pub use error::{CodecError, ConfigError};
+pub use family::{BinaryCode, EXHAUSTIVE_CEILING, EXHAUSTIVE_CEILING_LOG, Strategy};
+pub use wire::{binary_modulus, pack_bits, unpack_bits};

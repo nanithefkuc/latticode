@@ -1,0 +1,133 @@
+//! Invariant I5: steady-state encode and decode allocate nothing.
+//!
+//! A codec that allocates per received vector is not a codec for a
+//! real-time channel, and the cost is invisible in a throughput benchmark
+//! on an unloaded machine. This measures it directly.
+//!
+//! The counter is thread-local rather than global: the test harness
+//! allocates on its own threads, and a global count would measure that
+//! noise instead of the codec. `Cell` with a `const` initializer keeps the
+//! counting path itself allocation-free, so it cannot recurse into the
+//! allocator.
+
+#![allow(unsafe_code)]
+// Measured quantities narrow between integer types on bounded values.
+#![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: every method forwards to `System` unchanged; the only addition is
+// a thread-local increment that performs no allocation of its own.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        bump();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn bump() {
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Runs `body` and returns how many allocations it made on this thread.
+fn allocations_during<F: FnOnce()>(body: F) -> usize {
+    let before = ALLOCATIONS.with(Cell::get);
+    body();
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+use lattice_engine::CodeMembership;
+use latticode::BinaryCode;
+
+/// Deterministic cost fill, so the measurement is reproducible.
+struct CostRng(u64);
+
+impl CostRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+#[test]
+fn steady_state_decode_allocates_nothing() {
+    let exhaustive = BinaryCode::extended_hamming(3)
+        .unwrap()
+        .with_strategy_exhaustive()
+        .unwrap();
+    let syndrome = BinaryCode::extended_hamming(3).unwrap();
+    let mut costs = vec![0.0_f64; 2 * syndrome.length()];
+    let mut out = vec![0_u32; syndrome.length()];
+    let mut rng = CostRng(0xD00D);
+
+    // Warm-up: whatever one-time work exists happens here.
+    for cost in &mut costs {
+        *cost = f64::from((rng.next() % 1024) as u32) / 256.0;
+    }
+    exhaustive.decode_costs(&costs, &mut out).unwrap();
+    syndrome.decode_costs(&costs, &mut out).unwrap();
+
+    let count = allocations_during(|| {
+        for _ in 0..100 {
+            exhaustive.decode_costs(&costs, &mut out).unwrap();
+            syndrome.decode_costs(&costs, &mut out).unwrap();
+        }
+    });
+    assert_eq!(count, 0, "200 decodes allocated {count} times");
+}
+
+#[test]
+fn steady_state_encode_allocates_nothing() {
+    let code = BinaryCode::hamming(4).unwrap();
+    let message = [0b1011_u64];
+    let mut out = vec![0_u32; code.length()];
+    code.encode_into(&message, &mut out).unwrap();
+
+    let count = allocations_during(|| {
+        for _ in 0..100 {
+            code.encode_into(&message, &mut out).unwrap();
+        }
+    });
+    assert_eq!(count, 0, "100 encodes allocated {count} times");
+}
+
+#[test]
+fn decode_error_paths_do_not_allocate() {
+    let code = BinaryCode::hamming(3).unwrap();
+    let mut out = vec![0_u32; 7];
+    let short = [0.0_f64; 13];
+    let count = allocations_during(|| {
+        assert!(code.decode_costs(&short, &mut out).is_err());
+    });
+    assert_eq!(count, 0, "the error path allocated {count} times");
+}
+
+#[test]
+fn repeated_workload_allocations_are_counted() {
+    // The harness itself works: a fresh construction must allocate.
+    let count = allocations_during(|| {
+        let _ = BinaryCode::hamming(3).unwrap();
+    });
+    assert!(
+        count > 0,
+        "a construction allocating nothing is not credible"
+    );
+}
