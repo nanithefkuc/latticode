@@ -433,3 +433,167 @@ fn configuration_errors_are_typed() {
         })
     ));
 }
+
+/// The batch decode path is bit-identical to the per-vector path: same
+/// coordinates, same messages, on the same noisy inputs. The batch method
+/// exists for throughput, never for a different answer.
+#[test]
+fn batch_decode_matches_per_vector() {
+    let modem = modem_m2();
+    let mut scratch = ModemScratch::new(8);
+    let mut stream = DitherStream::new(0xBA7C, 0).unwrap();
+    let mut rng = Channel::new(0x0B47_C001);
+
+    let count = 16usize;
+    let dim = 8usize;
+    let mut messages = vec![0u128; count];
+    let mut dithers = vec![0.0f64; count * dim];
+    let mut received = vec![0.0f64; count * dim];
+    let mut x = [0.0f64; 8];
+
+    for v in 0..count {
+        let message = u128::from(rng.below(256));
+        messages[v] = message;
+        let d = &mut dithers[v * dim..v * dim + dim];
+        modem.dither_into(&mut stream, d, &mut scratch).unwrap();
+        modem.encode_into(message, d, &mut x, &mut scratch).unwrap();
+        for (slot, &tx) in received[v * dim..v * dim + dim].iter_mut().zip(&x) {
+            *slot = tx + 0.20 * rng.normal();
+        }
+    }
+
+    let snr = 0.286_740_306_601_217_13 / (0.20 * 0.20);
+
+    // Per-vector reference.
+    let mut ref_coords = vec![0i64; count * dim];
+    let mut ref_messages = vec![0u128; count];
+    for v in 0..count {
+        ref_messages[v] = modem
+            .decode_into(
+                snr,
+                &received[v * dim..v * dim + dim],
+                &dithers[v * dim..v * dim + dim],
+                &mut ref_coords[v * dim..v * dim + dim],
+                &mut scratch,
+            )
+            .unwrap();
+    }
+
+    // Batch.
+    let mut batch_coords = vec![0i64; count * dim];
+    let mut batch_messages = vec![0u128; count];
+    modem
+        .decode_batch_into(
+            snr,
+            &received,
+            &dithers,
+            &mut batch_coords,
+            &mut batch_messages,
+            &mut scratch,
+        )
+        .unwrap();
+
+    assert_eq!(batch_coords, ref_coords, "batch coordinates differ");
+    assert_eq!(batch_messages, ref_messages, "batch messages differ");
+}
+
+/// A batch of many vectors is one dispatch into the engine's batch kernel,
+/// not one per vector: the modem routes through `nearest_batch`. Observed
+/// through the `internals` dispatch counter.
+#[cfg(feature = "internals")]
+#[test]
+fn batch_decode_reports_one_dispatch() {
+    use latticode::modem::internals::{dispatch_count, reset_dispatch_count};
+
+    let modem = modem_m2();
+    let mut scratch = ModemScratch::new(8);
+    let dim = 8usize;
+    // At least the engine's dispatch crossover (8 vectors).
+    let count = 16usize;
+    let received = vec![0.1f64; count * dim];
+    let dithers = vec![0.0f64; count * dim];
+    let mut coords = vec![0i64; count * dim];
+    let mut messages = vec![0u128; count];
+
+    reset_dispatch_count();
+    modem
+        .decode_batch_into(
+            50.0,
+            &received,
+            &dithers,
+            &mut coords,
+            &mut messages,
+            &mut scratch,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_count(),
+        1,
+        "one batch call must be exactly one dispatch"
+    );
+
+    // A second batch is a second dispatch; per-vector decodes add none.
+    let mut one_coords = [0i64; 8];
+    for _ in 0..count {
+        modem
+            .decode_into(
+                50.0,
+                &received[..dim],
+                &dithers[..dim],
+                &mut one_coords,
+                &mut scratch,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        dispatch_count(),
+        1,
+        "per-vector decodes must not dispatch the batch kernel"
+    );
+}
+
+/// The Construction A fine lattice drives the modem end to end: `E_8` built
+/// from the `[8,4,4]` extended Hamming code, through the engine's
+/// `CodeMembership` seam, round-trips every message on a quiet channel.
+#[test]
+fn construction_a_modem_round_trips() {
+    use lattice_engine::ConstructionA;
+    use latticode::{BinaryCode, LatticeA};
+
+    let lattice = LatticeA::new(
+        BinaryCode::extended_hamming(3)
+            .unwrap()
+            .with_strategy_exhaustive()
+            .unwrap(),
+    )
+    .unwrap();
+    let generator = lattice.real_generator();
+    let modem: VoronoiCodec<ConstructionA<BinaryCode>> =
+        VoronoiCodec::self_similar(lattice.quantizer().clone(), &generator, 2).unwrap();
+    assert!(modem.codebook() == 256);
+
+    let mut scratch = ModemScratch::new(8);
+    let mut stream = DitherStream::new(0xC0A5, 0).unwrap();
+    let mut rng = Channel::new(0xC0A5_0001);
+    let mut dither = [0.0f64; 8];
+    let mut x = [0.0f64; 8];
+    let mut y = [0.0f64; 8];
+    let mut coords = [0i64; 8];
+
+    for _ in 0..200 {
+        let message = u128::from(rng.below(256));
+        modem
+            .dither_into(&mut stream, &mut dither, &mut scratch)
+            .unwrap();
+        modem
+            .encode_into(message, &dither, &mut x, &mut scratch)
+            .unwrap();
+        for (slot, &v) in y.iter_mut().zip(&x) {
+            *slot = v + 0.05 * rng.normal();
+        }
+        let recovered = modem
+            .decode_into(400.0, &y, &dither, &mut coords, &mut scratch)
+            .unwrap();
+        assert_eq!(recovered, message);
+    }
+}

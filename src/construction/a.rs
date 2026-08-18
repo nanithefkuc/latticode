@@ -44,6 +44,7 @@ use crate::family::BinaryCode;
 pub struct LatticeA {
     code: BinaryCode,
     lattice: ConstructionA<BinaryCode>,
+    basis: Basis<i64>,
     gram: Gram<i64>,
 }
 
@@ -57,10 +58,14 @@ impl LatticeA {
     /// guarantee a nonzero length and modulus two).
     pub fn new(code: BinaryCode) -> Result<Self, ConfigError> {
         let lattice = ConstructionA::new(code.clone()).map_err(ConfigError::Lattice)?;
-        let gram = Self::compute_gram(&code)?;
+        let basis = Self::compute_basis(&code)?;
+        let gram = basis
+            .gram()
+            .map_err(|err| ConfigError::Lattice(lattica::error::LatticeError::from(err)))?;
         Ok(Self {
             code,
             lattice,
+            basis,
             gram,
         })
     }
@@ -122,8 +127,30 @@ impl LatticeA {
         Ok(census.min_norm_sq.unwrap_or(0))
     }
 
-    /// The generator's integer matrix for `lattica`'s construction.
-    fn compute_gram(code: &BinaryCode) -> Result<Gram<i64>, ConfigError> {
+    /// The lattice's real generator, one basis vector per row, row-major
+    /// `n × n`.
+    ///
+    /// This is the ambient integer basis `lattica` builds for the
+    /// construction (`construction_a_basis`), returned as `f64` for the
+    /// [`VoronoiCodec`](crate::VoronoiCodec) to lay coset leaders and dither
+    /// on. The rows span the same lattice the engine's
+    /// [`quantizer`](LatticeA::quantizer) decodes, so a modem built from this
+    /// generator and that quantizer agree on coordinates.
+    #[must_use]
+    pub fn real_generator(&self) -> Vec<f64> {
+        let matrix = self.basis.as_matrix();
+        let (rows, cols) = (matrix.rows(), matrix.cols());
+        let mut out = Vec::with_capacity(rows * cols);
+        for i in 0..rows {
+            for j in 0..cols {
+                out.push(matrix.get(i, j) as f64);
+            }
+        }
+        out
+    }
+
+    /// The integer basis matrix for `lattica`'s construction.
+    fn compute_basis(code: &BinaryCode) -> Result<Basis<i64>, ConfigError> {
         let (k, n) = (code.dimension(), code.length());
         let mut data = Vec::with_capacity(k * n);
         for row in 0..k {
@@ -133,10 +160,6 @@ impl LatticeA {
         }
         let generator =
             IntMatrix::from_rows(k, n, &data).map_err(|err| ConfigError::Lattice(err.into()))?;
-        let basis: Basis<i64> =
-            construction_a_basis(2, &generator).map_err(ConfigError::Lattice)?;
-        basis
-            .gram()
-            .map_err(|err| ConfigError::Lattice(lattica::error::LatticeError::from(err)))
+        construction_a_basis(2, &generator).map_err(ConfigError::Lattice)
     }
 }

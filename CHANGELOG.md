@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0]
+
+Construction A end to end: a binary code carried through the nested-lattice
+modem over AWGN, its shaping gain reproducing the published constant.
+
+### Added
+
+- **The Construction A modem.** [`LatticeA::real_generator`] exposes the
+  lattice's ambient integer basis, so a [`VoronoiCodec`] can shape a
+  Construction A fine lattice — decoded through this crate's `CodeMembership`
+  seam — and run it end to end: dither, MMSE-scaled decode, coset recovery.
+  The `construction_a_awgn` example reproduces the published `0.6539 dB`
+  `E_8` shaping gain against a cube-shaped modem of matched rate, and the
+  gate refuses to pass outside the sampling band.
+- **Batch decode.** [`VoronoiCodec::decode_batch_into`] and its explicit-`α`
+  form decode a flat run of received vectors, routing the fine nearest-point
+  step through the engine's `nearest_batch` so its batch kernel dispatches
+  once per call at the 8-vector crossover rather than once per vector,
+  bit-identical to the per-vector path. Under the `internals` feature,
+  `modem::internals::dispatch_count` counts those dispatches.
+- **Recorded measurements.** `BENCHMARKS.md` carries the shaping gains
+  (cube, `E_8` Construction A, `BW_16`), the nominal coding gains recomputed
+  from `lattica` Gram matrices, word-error curves for the three shapings,
+  and the batch-decode throughput — each with its hardware, toolchain, and
+  command line.
+
 ## [0.0.0]
 
 The lattice-codec layer: error vocabulary, wire surface, and binary code

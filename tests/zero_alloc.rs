@@ -196,6 +196,70 @@ fn steady_state_modem_encode_decode_allocates_nothing() {
 }
 
 #[test]
+fn steady_state_modem_batch_decode_allocates_nothing() {
+    use lattica::named::e8_generator;
+    use lattice_engine::e8;
+    use latticode::{DitherStream, ModemScratch, VoronoiCodec};
+
+    let generator = e8_generator();
+    let flat: Vec<f64> = generator.iter().flat_map(|r| r.iter().copied()).collect();
+    let modem = VoronoiCodec::self_similar(e8(), &flat, 4).unwrap();
+
+    let dim = 8usize;
+    let count = 16usize;
+    let mut scratch = ModemScratch::new(dim);
+    let mut stream = DitherStream::new(0x00BA_7C40, 0).unwrap();
+    let mut single = [0.0f64; 8];
+    let mut received = vec![0.0f64; count * dim];
+    let dithers = vec![0.0f64; count * dim];
+    let mut coords = vec![0i64; count * dim];
+    let mut messages = vec![0u128; count];
+
+    // Build a corpus of transmitted vectors.
+    for v in 0..count {
+        modem
+            .dither_into(&mut stream, &mut single, &mut scratch)
+            .unwrap();
+        modem
+            .encode_into(
+                v as u128,
+                &single,
+                &mut received[v * dim..v * dim + dim],
+                &mut scratch,
+            )
+            .unwrap();
+    }
+
+    // Warm the batch planes.
+    modem
+        .decode_batch_into(
+            50.0,
+            &received,
+            &dithers,
+            &mut coords,
+            &mut messages,
+            &mut scratch,
+        )
+        .unwrap();
+
+    let allocs = allocations_during(|| {
+        for _ in 0..50 {
+            modem
+                .decode_batch_into(
+                    50.0,
+                    &received,
+                    &dithers,
+                    &mut coords,
+                    &mut messages,
+                    &mut scratch,
+                )
+                .unwrap();
+        }
+    });
+    assert_eq!(allocs, 0, "50 batch decodes allocated {allocs} times");
+}
+
+#[test]
 fn repeated_workload_allocations_are_counted() {
     // The harness itself works: a fresh construction must allocate.
     let count = allocations_during(|| {

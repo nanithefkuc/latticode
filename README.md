@@ -71,15 +71,23 @@ of `gfm` one directory up (the same interim convention `ccrlnc` uses).
 
 ## Status
 
-Early development. The codec surface lands incrementally; correctness is
-gated end to end on reproducing the published constants above.
+`0.1`: Constructions A end to end. The binary code families, the
+`GF(2^m) → Z_{2^m}` wire surface, Construction A over the engine's
+soft-decision seam, and the nested-lattice modem — dither, MMSE scaling,
+coset recovery, and a batch decode routed through the engine's kernel — are
+in place. The release gate reproduces the published `0.6539 dB` `E_8`
+shaping gain end to end, and the recorded shaping gains, coding gains, and
+word-error curves live in [`BENCHMARKS.md`](BENCHMARKS.md). Constructions
+B–D land next; the codec surface grows incrementally, correctness gated on
+reproducing the published constants above.
 
 ## Building
 
 ```sh
 cargo build
 cargo test
-cargo run --release --example e8_modem   # release gate, once the modem lands
+cargo run --release --example e8_modem              # self-similar E_8 gate
+cargo run --release --example construction_a_awgn   # Construction A gate
 ```
 
 ## License

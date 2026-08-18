@@ -33,9 +33,9 @@ dependencies = [
 [[package]]
 name = "gfm"
 version = "0.0.0"
+source = "git+https://github.com/nanithefkuc/gfm?rev=f16e1a27887c7d1ceda849e093166daaa64c09d4#f16e1a27887c7d1ceda849e093166daaa64c09d4"
 dependencies = [
  "fgf",
- "univariate",
 ]
 
 [[package]]
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "latticode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fgf",
  "gfm",
@@ -115,13 +115,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "univariate"
-version = "0.0.0"
-dependencies = [
- "fgf",
-]
 
 [[package]]
 name = "winarm-cpufeatures"

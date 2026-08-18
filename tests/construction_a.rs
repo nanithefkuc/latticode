@@ -228,6 +228,19 @@ fn nominal_coding_gains_reproduce_the_published_table() {
         );
     }
 
+    // The D_n family across several ranks: γ_c = 2^(1 − 2/n), computed from
+    // the formula and recomputed from lattica's Gram, never tabulated.
+    for n in [5usize, 6, 8, 12] {
+        let gram = lattica::named::d_n::<i64>(n).unwrap();
+        let gains = nominal_coding_gain(&gram).unwrap();
+        let expected = 2.0_f64.powf(1.0 - 2.0 / n as f64);
+        assert!(
+            (gains.nominal_coding_gain - expected).abs() < 1e-9,
+            "D_{n}: γ_c {} vs {expected}",
+            gains.nominal_coding_gain
+        );
+    }
+
     let lattice = LatticeA::new(BinaryCode::extended_hamming(3).unwrap()).unwrap();
     let gains = nominal_coding_gain(lattice.gram()).unwrap();
     let e8 = nominal_coding_gain(&lattica::named::e8::<i64>().unwrap()).unwrap();

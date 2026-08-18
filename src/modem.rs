@@ -45,7 +45,7 @@
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 #![allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
 
-use lattice_engine::{Quantizer, Scaled, mod_lattice};
+use lattice_engine::{Quantizer, Scaled, mod_lattice, nearest_batch};
 
 use crate::dither::DitherStream;
 use crate::{CodecError, ConfigError};
@@ -59,6 +59,41 @@ use crate::{CodecError, ConfigError};
 #[must_use]
 pub fn mmse_alpha(snr: f64) -> f64 {
     snr / (1.0 + snr)
+}
+
+/// Records one batch dispatch on this thread. Compiled to nothing unless the
+/// `internals` feature is on, so the hot path pays for it only when a test
+/// or benchmark is watching.
+#[inline]
+fn note_dispatch() {
+    #[cfg(feature = "internals")]
+    DISPATCHES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "internals")]
+thread_local! {
+    static DISPATCHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Unstable batch-dispatch instrumentation, behind the `internals` feature.
+///
+/// The modem routes every batch decode through
+/// [`nearest_batch`]; this counts how many
+/// such dispatches it has made on the current thread, so a test can prove a
+/// batch of `n` vectors is one dispatch rather than `n` per-vector decodes.
+/// Not a compatibility promise.
+#[cfg(feature = "internals")]
+pub mod internals {
+    /// The number of batch dispatches on this thread since the last reset.
+    #[must_use]
+    pub fn dispatch_count() -> u64 {
+        super::DISPATCHES.with(core::cell::Cell::get)
+    }
+
+    /// Resets this thread's batch-dispatch counter to zero.
+    pub fn reset_dispatch_count() {
+        super::DISPATCHES.with(|count| count.set(0));
+    }
 }
 
 /// A nested-lattice modem over `Λ_f` shaped by `M · Λ_f`.
@@ -88,6 +123,11 @@ pub struct ModemScratch {
     folded: Vec<f64>,
     raw: Vec<f64>,
     decoded: Vec<i64>,
+    /// Flat batch planes, strided by the dimension, for the batch decode
+    /// path: shifted-and-folded input and the engine's decoded output.
+    shifted_plane: Vec<f64>,
+    folded_plane: Vec<f64>,
+    decoded_plane: Vec<i64>,
     engine: lattice_engine::Scratch,
 }
 
@@ -100,6 +140,9 @@ impl ModemScratch {
             folded: vec![0.0; dim],
             raw: vec![0.0; dim],
             decoded: vec![0; dim],
+            shifted_plane: vec![0.0; dim],
+            folded_plane: vec![0.0; dim],
+            decoded_plane: vec![0; dim],
             engine: lattice_engine::Scratch::new(dim),
         }
     }
@@ -108,6 +151,18 @@ impl ModemScratch {
     fn ensure(&mut self, dim: usize) {
         if self.shifted.len() < dim {
             *self = Self::new(dim);
+        }
+    }
+
+    /// Grows the flat batch planes to hold `count` vectors of `dim`
+    /// coordinates, once.
+    fn ensure_batch(&mut self, dim: usize, count: usize) {
+        self.ensure(dim);
+        let needed = dim * count;
+        if self.shifted_plane.len() < needed {
+            self.shifted_plane = vec![0.0; needed];
+            self.folded_plane = vec![0.0; needed];
+            self.decoded_plane = vec![0; needed];
         }
     }
 }
@@ -446,18 +501,140 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
             .nearest(&folded[..self.dim], &mut decoded[..self.dim], engine)
             .map_err(CodecError::from)?;
 
-        // Engine output is `scale · v`; coordinates are `v · B⁻¹`, rounded
-        // with the engine's ties-away rule.
+        // Coordinates and message via the shared, order-fixed reduction, so
+        // the batch path is bit-identical to the per-vector one.
+        let message = self.coords_and_message(&decoded[..self.dim], coords_out);
+        Ok(message)
+    }
+
+    /// Decodes a batch of received vectors, routing the fine nearest-point
+    /// step through the engine's
+    /// [`nearest_batch`] so its kernel
+    /// dispatch fires at the engine's crossover (8 vectors). One dispatch
+    /// per call, not one per vector.
+    ///
+    /// `y`, `dither`, and `coords_out` are flat and strided by the
+    /// dimension; `messages_out` holds one message per vector. All four must
+    /// describe the same vector count.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::Decode`] from the engine's modulo or decoder, plus
+    /// [`CodecError::LengthMismatch`] when the buffers do not agree on a
+    /// whole number of dimension-sized vectors. Outputs are untouched on a
+    /// length failure; a mid-batch decode failure follows the engine's
+    /// partial-write contract.
+    pub fn decode_batch_into(
+        &self,
+        snr: f64,
+        y: &[f64],
+        dither: &[f64],
+        coords_out: &mut [i64],
+        messages_out: &mut [u128],
+        scratch: &mut ModemScratch,
+    ) -> Result<(), CodecError> {
+        self.decode_batch_with_alpha_into(
+            mmse_alpha(snr),
+            y,
+            dither,
+            coords_out,
+            messages_out,
+            scratch,
+        )
+    }
+
+    /// Batch decode with an explicit scaling factor; see
+    /// [`decode_batch_into`](VoronoiCodec::decode_batch_into) and
+    /// [`decode_with_alpha_into`](VoronoiCodec::decode_with_alpha_into).
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_batch_into`](VoronoiCodec::decode_batch_into).
+    pub fn decode_batch_with_alpha_into(
+        &self,
+        alpha: f64,
+        y: &[f64],
+        dither: &[f64],
+        coords_out: &mut [i64],
+        messages_out: &mut [u128],
+        scratch: &mut ModemScratch,
+    ) -> Result<(), CodecError> {
+        let dim = self.dim;
+        if y.is_empty() || !y.len().is_multiple_of(dim) {
+            return Err(CodecError::LengthMismatch {
+                expected: dim,
+                got: y.len(),
+            });
+        }
+        let count = y.len() / dim;
+        let span = count * dim;
+        if dither.len() != span {
+            return Err(CodecError::LengthMismatch {
+                expected: span,
+                got: dither.len(),
+            });
+        }
+        if coords_out.len() != span {
+            return Err(CodecError::LengthMismatch {
+                expected: span,
+                got: coords_out.len(),
+            });
+        }
+        if messages_out.len() != count {
+            return Err(CodecError::LengthMismatch {
+                expected: count,
+                got: messages_out.len(),
+            });
+        }
+        scratch.ensure_batch(dim, count);
+        let ModemScratch {
+            shifted_plane,
+            folded_plane,
+            decoded_plane,
+            engine,
+            ..
+        } = scratch;
+        let shifted = &mut shifted_plane[..span];
+        let folded = &mut folded_plane[..span];
+        let decoded = &mut decoded_plane[..span];
+
+        for (slot, (&received, &d)) in shifted.iter_mut().zip(y.iter().zip(dither.iter())) {
+            *slot = alpha * received + d;
+        }
+        let shaping = Scaled::new(&self.fine, self.modulus()).map_err(CodecError::Lattice)?;
+        for (src, dst) in shifted.chunks_exact(dim).zip(folded.chunks_exact_mut(dim)) {
+            mod_lattice(&shaping, src, dst, engine).map_err(CodecError::from)?;
+        }
+
+        note_dispatch();
+        nearest_batch(&self.fine, folded, decoded, engine).map_err(CodecError::from)?;
+
+        for ((point, coords), message) in decoded
+            .chunks_exact(dim)
+            .zip(coords_out.chunks_exact_mut(dim))
+            .zip(messages_out.iter_mut())
+        {
+            *message = self.coords_and_message(point, coords);
+        }
+        Ok(())
+    }
+
+    /// Recovers a decoded point's basis coordinates (into `coords_out`) and
+    /// its message index, in one fixed operation order shared by the
+    /// per-vector and batch paths.
+    ///
+    /// `decoded` is the engine output `scale · v`; coordinates are
+    /// `v · B⁻¹`, rounded with the engine's ties-away rule, and the message
+    /// is those coordinates mod `M`, little-endian.
+    fn coords_and_message(&self, decoded: &[i64], coords_out: &mut [i64]) -> u128 {
         let scale = self.scale as f64;
         for (j, slot) in coords_out.iter_mut().enumerate() {
             let mut value = 0.0;
-            for (k, &component) in decoded[..self.dim].iter().enumerate() {
+            for (k, &component) in decoded.iter().enumerate() {
                 value += component as f64 * self.inverse[k * self.dim + j];
             }
             *slot = round_away(value / scale);
         }
-
-        // The message: coordinates mod M, little-endian.
         let mut index = 0u128;
         let mut place = 1u128;
         for &coordinate in coords_out.iter() {
@@ -465,7 +642,7 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
             index += digit * place;
             place *= self.modulus;
         }
-        Ok(index)
+        index
     }
 
     /// `x mod Λ_s` through the engine, on caller scratch.
