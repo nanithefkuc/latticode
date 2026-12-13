@@ -15,14 +15,12 @@
 #![allow(clippy::missing_panics_doc, clippy::must_use_candidate)]
 #![allow(clippy::unreadable_literal, clippy::unusual_byte_groupings)]
 
-mod oracles;
-
 use lattica::named::{e8 as e8_gram, e8_generator};
 use lattica::nested::Nested;
 use lattice_engine::e8;
 use latticode::{DitherStream, ModemScratch, VoronoiCodec, mmse_alpha};
 
-use oracles::CostRng;
+use crate::oracles::CostRng;
 
 /// The modem under test at `M = 2`, plus its scratch.
 fn modem_m2() -> VoronoiCodec<lattice_engine::DnPlus> {

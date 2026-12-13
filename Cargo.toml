@@ -46,6 +46,11 @@ cast_possible_truncation = "warn"
 cast_precision_loss = "warn"
 float_cmp = "warn"
 
+[profile.test]
+opt-level = 1
+lto = "off"
+debug = "line-tables-only"
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

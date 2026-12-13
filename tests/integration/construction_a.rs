@@ -10,12 +10,12 @@
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 #![allow(clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::float_cmp)]
 
-mod oracles;
+use crate::oracles;
 
 use lattice_engine::{CodeMembership, Quantizer};
 use latticode::{BinaryCode, LatticeA, nominal_coding_gain};
 
-use oracles::CostRng;
+use crate::oracles::CostRng;
 
 /// `E_8` scaled by `√2` has the doubled Cartan matrix; the Construction A
 /// Gram must equal it entry for entry, and the census must recompute
