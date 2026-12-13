@@ -7,13 +7,11 @@
 // conversion is exact.
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 
-mod oracles;
-
 use gfm::bits::{BitMatrix, Ple, PleScratch};
 use lattice_engine::CodeMembership;
 use latticode::{BinaryCode, ConfigError, Strategy};
 
-use oracles::{CostRng, argmin, codewords};
+use crate::oracles::{CostRng, argmin, codewords};
 
 /// Packs a code's generator into the oracle's row-major words.
 fn packed_generator(code: &BinaryCode) -> Vec<u64> {
