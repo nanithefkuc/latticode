@@ -1,30 +1,22 @@
 //! The codec error vocabulary.
 //!
-//! Two small enums, one per failure moment. [`ConfigError`] is raised at
-//! construction, when a code family or construction is handed geometry it
-//! cannot honor — odd-weight codes to Construction B, non-nested chains to
-//! Construction D, codebooks above the exhaustive ceiling. [`CodecError`] is
-//! raised at runtime, wrapping the shared [`lattica`] error vocabulary
-//! rather than forking it, plus the message-format failures that have no
-//! upstream analogue.
-//!
-//! Upstream failures keep their identity: budget exhaustion arrives as
-//! `DecodeError::BudgetExhausted` inside [`CodecError::Decode`] and is never
-//! flattened into a generic variant — a caller distinguishing "the channel
-//! was too bad" from "the configuration was wrong" depends on that
-//! difference.
+//! Two enums split configuration errors from runtime failures.
+//! [`ConfigError`] is raised at construction when a code family, lattice lift,
+//! or modem configuration violates a mathematical or bounded-resource limit.
+//! [`CodecError`] is raised during encoding, decoding, dither generation, or
+//! gain computation, wrapping upstream errors from [`lattica`] and
+//! [`lattica_engine`] without flattening their identity, alongside this
+//! crate's message-format, range, and lattice-certification failures.
 
 use core::fmt;
 
-// Every variant carries its numbers inline; nothing here allocates.
-use lattica::error::{DecodeError, LatticeError};
+use lattica::error::{EnumerationError, LatticeError};
+use lattica_engine::DecodeError;
 
-/// A construction-time failure: the configuration cannot describe a codec.
+/// A construction-time failure: the configuration cannot describe a valid codec.
 ///
 /// The offending value and the limit it violated travel in the variant, so a
-/// caller's error report names the exact defect. Construction is the only
-/// fallible moment for geometry; runtime decode failures are
-/// [`CodecError`].
+/// caller's error report names the exact defect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -35,70 +27,74 @@ pub enum ConfigError {
         /// The dimension the offending part supplied.
         got: usize,
     },
-    /// A zero length or empty level list; there is no code, so no codec.
+    /// A zero length, zero dimension, or rank below the family minimum.
     Degenerate,
-    /// Construction B requires every codeword to have even weight; row `row`
-    /// of the supplied generator has weight `weight`.
-    OddWeightCode {
-        /// The offending generator row index.
-        row: usize,
-        /// Its Hamming weight.
-        weight: usize,
-    },
-    /// Construction D requires a nested chain `C_0 ⊆ … ⊆ C_{a-1}`; the code
-    /// at `level` is not contained in its successor.
-    ChainNotNested {
-        /// The first level whose containment in the next level fails.
-        level: usize,
-    },
-    /// A `q = 2^m` family was supplied through a representation map whose
-    /// lifted codeword set is not closed under addition — the lift cannot be
-    /// a lattice, whatever the downstream construction does with it.
-    NotAdditive,
-    /// A modulus outside the supported set (below 2, or not a power of two
-    /// where the construction's residue arithmetic requires one).
+    /// A modulus outside the supported set (below 2, or not a power of two).
     UnsupportedModulus {
         /// The offending modulus.
-        q: u32,
+        modulus: i64,
     },
-    /// An exhaustive maximum-likelihood decoder was requested for a
-    /// codebook larger than the fixed ceiling; the strategy refuses rather
-    /// than silently becoming slow.
+    /// A quantizer output scale that is non-positive, not a power of two, or
+    /// inconsistent with the scaled basis denominator.
+    UnsupportedScale {
+        /// The quantizer's reported output scale.
+        scale: i64,
+        /// The basis's squared denominator.
+        denominator_sq: i64,
+    },
+    /// An exhaustive maximum-likelihood decoder was requested for a codebook
+    /// larger than the fixed ceiling.
     CodebookTooLarge {
         /// The code's codeword count.
         codewords: u128,
         /// The exhaustive strategy's fixed ceiling.
         ceiling: u128,
     },
-    /// A named family's order parameter is outside the accepted range (the
-    /// Hamming order `r`, or the Reed–Muller order `m`).
+    /// Exhaustive codeword work (`length * 2^dimension`) exceeds the fixed
+    /// exhaustive work budget.
+    WorkBudgetTooLarge {
+        /// The computed symbol-evaluation work product.
+        work: u128,
+        /// The fixed exhaustive work ceiling.
+        ceiling: u128,
+    },
+    /// A modem's maximum coset-leader numerator magnitude (`M * S`) exceeds the
+    /// supported exact binary64 envelope.
+    LeaderBoundExceeded {
+        /// The computed `M * S` bound.
+        bound: u128,
+        /// The supported maximum `M * S`.
+        max: u128,
+    },
+    /// Exact Voronoi shaping requires a maximum-likelihood Construction A code,
+    /// not a bounded-distance syndrome configuration.
+    RequiresMaximumLikelihood,
+    /// A named family's order parameter is outside the accepted range.
     UnsupportedOrder {
         /// The requested order.
         order: u32,
         /// The largest accepted order.
         max: u32,
     },
-    /// A quantity exceeded the largest value its carrier can represent —
-    /// for example a code dimension above the `u64` cardinality range.
+    /// A configuration quantity exceeded the largest value its layer accepts.
     ParameterTooLarge {
         /// The offending value.
         value: usize,
         /// The largest accepted value.
         max: usize,
     },
-    /// Syndrome decoding was requested for a family whose coset-leader
-    /// table is not known in closed form; it is provided for the Hamming
-    /// families only.
+    /// Syndrome decoding was requested for a family whose coset-leader table is
+    /// not provided; it is available for the Hamming families only.
     StrategyUnavailable,
-    /// The underlying bit-matrix layer rejected a geometry (a size product
-    /// overflow); the offending numbers are in the wrapped error.
-    Geometry(gfm::GeometryError),
-    /// A dither stream was seeded with zero, the one state the generator
-    /// cannot use.
+    /// A dither stream was seeded with zero.
     ZeroSeed,
-    /// The lattice layers rejected a construction; the offending numbers
-    /// are in the wrapped error.
-    Lattice(lattica::error::LatticeError),
+    /// A nonzero `(seed, usage)` pair mixed to the forbidden zero generator
+    /// state.
+    ZeroDitherState,
+    /// The underlying bit-matrix layer rejected a geometry capacity request.
+    Capacity(gfm::CapacityError),
+    /// The lattice layers rejected a construction.
+    Lattice(LatticeError),
 }
 
 impl fmt::Display for ConfigError {
@@ -107,23 +103,31 @@ impl fmt::Display for ConfigError {
             Self::DimensionMismatch { expected, got } => {
                 write!(f, "dimension mismatch: expected {expected}, got {got}")
             }
-            Self::Degenerate => write!(f, "degenerate configuration: no code to build from"),
-            Self::OddWeightCode { row, weight } => write!(
+            Self::Degenerate => {
+                write!(f, "degenerate configuration: empty or below minimum rank")
+            }
+            Self::UnsupportedModulus { modulus } => write!(f, "unsupported modulus {modulus}"),
+            Self::UnsupportedScale {
+                scale,
+                denominator_sq,
+            } => write!(
                 f,
-                "construction B needs even-weight codewords: row {row} has weight {weight}"
+                "unsupported scale {scale} for squared denominator {denominator_sq}"
             ),
-            Self::ChainNotNested { level } => write!(
-                f,
-                "construction D needs a nested chain: level {level} is not contained in its successor"
-            ),
-            Self::NotAdditive => write!(
-                f,
-                "representation map is not additively closed: the lift cannot be a lattice"
-            ),
-            Self::UnsupportedModulus { q } => write!(f, "unsupported modulus {q}"),
             Self::CodebookTooLarge { codewords, ceiling } => write!(
                 f,
                 "codebook of {codewords} codewords exceeds the exhaustive ceiling of {ceiling}"
+            ),
+            Self::WorkBudgetTooLarge { work, ceiling } => write!(
+                f,
+                "exhaustive decode work {work} exceeds the ceiling of {ceiling}"
+            ),
+            Self::LeaderBoundExceeded { bound, max } => {
+                write!(f, "leader bound {bound} exceeds the maximum {max}")
+            }
+            Self::RequiresMaximumLikelihood => write!(
+                f,
+                "voronoi shaping requires a maximum-likelihood Construction A code"
             ),
             Self::UnsupportedOrder { order, max } => {
                 write!(f, "order {order} outside the supported range (max {max})")
@@ -131,59 +135,91 @@ impl fmt::Display for ConfigError {
             Self::ParameterTooLarge { value, max } => {
                 write!(f, "value {value} exceeds the representable maximum {max}")
             }
-            Self::StrategyUnavailable => {
-                write!(
-                    f,
-                    "syndrome decoding is available only for the Hamming families"
-                )
-            }
-            Self::Geometry(err) => write!(f, "bit-matrix geometry rejected: {err}"),
+            Self::StrategyUnavailable => write!(
+                f,
+                "syndrome decoding is available only for the Hamming families"
+            ),
             Self::ZeroSeed => write!(f, "dither seed must be nonzero"),
+            Self::ZeroDitherState => write!(f, "mixed dither state must be nonzero"),
+            Self::Capacity(err) => write!(f, "bit-matrix capacity rejected: {err}"),
             Self::Lattice(err) => write!(f, "lattice construction rejected: {err}"),
         }
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Capacity(err) => Some(err),
+            Self::Lattice(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<gfm::CapacityError> for ConfigError {
+    fn from(err: gfm::CapacityError) -> Self {
+        Self::Capacity(err)
+    }
+}
+
+impl From<LatticeError> for ConfigError {
+    fn from(err: LatticeError) -> Self {
+        Self::Lattice(err)
+    }
+}
 
 /// A runtime codec failure.
 ///
-/// Wraps the shared lattice error vocabulary — [`DecodeError`] from the
-/// decode paths, [`LatticeError`] from construction arithmetic — and adds
-/// the message-format failures (buffer lengths, coset indices) that are this
-/// crate's own.
+/// Wraps upstream [`DecodeError`], [`EnumerationError`], and [`LatticeError`]
+/// values while preserving their identity, and reports runtime codec parameter
+/// and message-format errors without panicking on caller slice mismatches.
 ///
-/// Not `Eq`, for the same reason [`DecodeError`] is not: budget exhaustion
-/// carries the squared radius that was in effect, and a float has no total
-/// equality.
+/// Not `Eq`, because wrapped decode errors and parameter errors carry `f64`
+/// payloads without total equality.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CodecError {
-    /// A decode-path failure, including budget exhaustion and coordinate
-    /// range violations. Kept whole; see the module documentation.
+    /// A decode-path failure from the lattice engine, including budget
+    /// exhaustion and non-finite or out-of-range coordinates.
     Decode(DecodeError),
+    /// An exact structural enumeration failure from `lattica`.
+    Enumeration(EnumerationError),
     /// A lattice-arithmetic failure surfaced through a codec operation.
     Lattice(LatticeError),
-    /// A buffer disagrees with the dimension the codec is configured for.
+    /// A quantizer emitted an integer point outside the configured fine lattice
+    /// basis.
+    NotInLattice,
+    /// An SNR parameter was negative, `-inf`, or `NaN`.
+    InvalidSnr {
+        /// The rejected SNR value.
+        snr: f64,
+    },
+    /// An explicit MMSE scaling factor was non-finite (`NaN` or infinite).
+    InvalidAlpha {
+        /// The rejected scaling factor.
+        alpha: f64,
+    },
+    /// A buffer disagrees with the length the codec expects.
     LengthMismatch {
-        /// The configured dimension.
+        /// The expected slice length.
         expected: usize,
-        /// The supplied length.
+        /// The supplied slice length.
         got: usize,
     },
-    /// A message index lies outside the codebook; there is no such coset.
+    /// A message index lies outside the codebook.
     CosetIndexOutOfRange {
         /// The requested index.
         index: u128,
         /// The codebook size.
         count: u128,
     },
-    /// A residue is outside the canonical range of the code's modulus.
+    /// A residue is outside the canonical range of the code or modem modulus.
     ResidueOutOfRange {
         /// The offending residue.
-        found: u32,
-        /// The modulus it must lie below.
-        modulus: u32,
+        found: i64,
+        /// The modulus it must lie within (`0..modulus`).
+        modulus: i64,
     },
     /// A message carried a set bit at or above the code's dimension.
     MessageBits {
@@ -200,7 +236,18 @@ impl fmt::Display for CodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Decode(err) => write!(f, "decode failed: {err}"),
+            Self::Enumeration(err) => write!(f, "enumeration failed: {err}"),
             Self::Lattice(err) => write!(f, "lattice arithmetic failed: {err}"),
+            Self::NotInLattice => write!(
+                f,
+                "decoded point does not lie in the configured fine lattice basis"
+            ),
+            Self::InvalidSnr { snr } => {
+                write!(f, "invalid SNR {snr}: must be non-negative and not NaN")
+            }
+            Self::InvalidAlpha { alpha } => {
+                write!(f, "invalid scaling factor {alpha}: must be finite")
+            }
             Self::LengthMismatch { expected, got } => {
                 write!(f, "length mismatch: expected {expected}, got {got}")
             }
@@ -222,6 +269,7 @@ impl std::error::Error for CodecError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(err) => Some(err),
+            Self::Enumeration(err) => Some(err),
             Self::Lattice(err) => Some(err),
             Self::Config(err) => Some(err),
             _ => None,
@@ -232,6 +280,12 @@ impl std::error::Error for CodecError {
 impl From<DecodeError> for CodecError {
     fn from(err: DecodeError) -> Self {
         Self::Decode(err)
+    }
+}
+
+impl From<EnumerationError> for CodecError {
+    fn from(err: EnumerationError) -> Self {
+        Self::Enumeration(err)
     }
 }
 
@@ -249,72 +303,173 @@ impl From<ConfigError> for CodecError {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use super::*;
 
     #[test]
-    fn config_messages_name_the_offending_value_and_limit() {
-        let err = ConfigError::DimensionMismatch {
-            expected: 8,
-            got: 7,
-        };
-        assert_eq!(err.to_string(), "dimension mismatch: expected 8, got 7");
+    fn config_errors_display_details_and_preserve_sources() {
+        let cap =
+            gfm::bits::BitMatrix::zeros(usize::try_from(isize::MAX).unwrap(), 64).unwrap_err();
+        let cap_err = ConfigError::from(cap.clone());
+        assert!(cap_err.to_string().contains("capacity"));
+        assert!(cap_err.source().is_some());
 
-        let err = ConfigError::CodebookTooLarge {
-            codewords: 1_048_577,
-            ceiling: 1_048_576,
-        };
-        assert!(
-            err.to_string().contains("1048577") && err.to_string().contains("1048576"),
-            "message should carry both numbers: {err}"
-        );
+        let lat_err = ConfigError::from(LatticeError::Singular);
+        assert!(lat_err.to_string().contains("singular"));
+        assert!(lat_err.source().is_some());
 
-        let err = ConfigError::UnsupportedOrder { order: 9, max: 6 };
-        assert_eq!(
-            err.to_string(),
-            "order 9 outside the supported range (max 6)"
-        );
+        let cases = [
+            (
+                ConfigError::DimensionMismatch {
+                    expected: 8,
+                    got: 7,
+                },
+                "dimension mismatch: expected 8, got 7",
+            ),
+            (
+                ConfigError::Degenerate,
+                "degenerate configuration: empty or below minimum rank",
+            ),
+            (
+                ConfigError::UnsupportedModulus { modulus: 3 },
+                "unsupported modulus 3",
+            ),
+            (
+                ConfigError::UnsupportedScale {
+                    scale: 3,
+                    denominator_sq: 4,
+                },
+                "unsupported scale 3 for squared denominator 4",
+            ),
+            (
+                ConfigError::CodebookTooLarge {
+                    codewords: 1_048_577,
+                    ceiling: 1_048_576,
+                },
+                "codebook of 1048577 codewords exceeds the exhaustive ceiling of 1048576",
+            ),
+            (
+                ConfigError::WorkBudgetTooLarge {
+                    work: 40_000_000,
+                    ceiling: 33_554_432,
+                },
+                "exhaustive decode work 40000000 exceeds the ceiling of 33554432",
+            ),
+            (
+                ConfigError::LeaderBoundExceeded {
+                    bound: 1u128 << 50,
+                    max: 1u128 << 48,
+                },
+                "leader bound 1125899906842624 exceeds the maximum 281474976710656",
+            ),
+            (
+                ConfigError::RequiresMaximumLikelihood,
+                "voronoi shaping requires a maximum-likelihood Construction A code",
+            ),
+            (
+                ConfigError::UnsupportedOrder { order: 9, max: 6 },
+                "order 9 outside the supported range (max 6)",
+            ),
+            (
+                ConfigError::ParameterTooLarge { value: 64, max: 63 },
+                "value 64 exceeds the representable maximum 63",
+            ),
+            (
+                ConfigError::StrategyUnavailable,
+                "syndrome decoding is available only for the Hamming families",
+            ),
+            (ConfigError::ZeroSeed, "dither seed must be nonzero"),
+            (
+                ConfigError::ZeroDitherState,
+                "mixed dither state must be nonzero",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+            assert!(err.source().is_none());
+        }
     }
 
     #[test]
-    fn upstream_failures_keep_their_identity() {
-        let err = CodecError::from(DecodeError::NotInLattice);
-        assert!(matches!(err, CodecError::Decode(DecodeError::NotInLattice)));
+    fn codec_errors_display_details_and_preserve_sources() {
+        let decode = CodecError::from(DecodeError::NonFinite { index: 2 });
         assert_eq!(
-            err.to_string(),
-            "decode failed: point is not in the lattice"
+            decode.to_string(),
+            "decode failed: coordinate 2 is not finite"
         );
-        assert!(std::error::Error::source(&err).is_some());
-    }
+        assert!(decode.source().is_some());
 
-    #[test]
-    fn codec_message_names_index_and_count() {
-        let err = CodecError::CosetIndexOutOfRange {
-            index: 300,
-            count: 256,
-        };
+        let enum_err = CodecError::from(EnumerationError::NotALattice);
         assert_eq!(
-            err.to_string(),
-            "coset index 300 out of range for 256 codewords"
+            enum_err.to_string(),
+            "enumeration failed: form is not positive definite"
         );
-    }
+        assert!(enum_err.source().is_some());
 
-    #[test]
-    fn config_wraps_through_the_codec_error() {
-        let err = CodecError::from(ConfigError::ZeroSeed);
-        assert!(matches!(err, CodecError::Config(ConfigError::ZeroSeed)));
+        let lattice = CodecError::from(LatticeError::BadModulus);
         assert_eq!(
-            err.to_string(),
+            lattice.to_string(),
+            "lattice arithmetic failed: modulus is out of range"
+        );
+        assert!(lattice.source().is_some());
+
+        let config = CodecError::from(ConfigError::ZeroSeed);
+        assert_eq!(
+            config.to_string(),
             "invalid configuration: dither seed must be nonzero"
         );
-        assert!(std::error::Error::source(&err).is_some());
-    }
+        assert!(config.source().is_some());
 
-    #[test]
-    fn message_bits_names_the_bit_and_dimension() {
-        let err = CodecError::MessageBits {
-            bit: 7,
-            dimension: 4,
-        };
-        assert_eq!(err.to_string(), "message bit 7 at or above the dimension 4");
+        let leaf_cases = [
+            (
+                CodecError::NotInLattice,
+                "decoded point does not lie in the configured fine lattice basis",
+            ),
+            (
+                CodecError::InvalidSnr { snr: -1.0 },
+                "invalid SNR -1: must be non-negative and not NaN",
+            ),
+            (
+                CodecError::InvalidAlpha {
+                    alpha: f64::INFINITY,
+                },
+                "invalid scaling factor inf: must be finite",
+            ),
+            (
+                CodecError::LengthMismatch {
+                    expected: 8,
+                    got: 7,
+                },
+                "length mismatch: expected 8, got 7",
+            ),
+            (
+                CodecError::CosetIndexOutOfRange {
+                    index: 300,
+                    count: 256,
+                },
+                "coset index 300 out of range for 256 codewords",
+            ),
+            (
+                CodecError::ResidueOutOfRange {
+                    found: -1,
+                    modulus: 4,
+                },
+                "residue -1 out of range for modulus 4",
+            ),
+            (
+                CodecError::MessageBits {
+                    bit: 7,
+                    dimension: 4,
+                },
+                "message bit 7 at or above the dimension 4",
+            ),
+        ];
+
+        for (err, expected) in leaf_cases {
+            assert_eq!(err.to_string(), expected);
+            assert!(err.source().is_none());
+        }
     }
 }

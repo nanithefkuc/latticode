@@ -1,22 +1,21 @@
-//! Binary linear codes: the families that feed Constructions A–D.
+//! Binary linear codes: the families that feed Construction A.
 //!
-//! All algebra is [`gfm`]'s — the generator and parity matrices are
+//! All GF(2) algebra is [`gfm`]'s — the generator and parity matrices are
 //! [`BitMatrix`] and every rank fact comes from its one elimination. This
 //! module owns the families (Hamming, extended Hamming, first-order
 //! Reed–Muller, caller generators), the frozen generator conventions, the
 //! message↔codeword map, and the [`CodeMembership`] implementation the
 //! lattice layers consume.
 
-// Construction narrows small counts (orders r ≤ 6, lengths ≤ 2^19, shifts on
-// k ≤ 63) between integer types; every conversion below is exact for every
-// value the constructors admit.
+// Construction narrows small bounded counts (orders r <= 6, lengths <= 1024,
+// shifts on k <= 63) between integer types; every conversion below is exact
+// for every value the constructors admit.
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 
 use core::num::NonZeroU32;
 
 use gfm::bits::{BitMatrix, Ple, PleScratch};
-use lattica::error::DecodeError;
-use lattice_engine::CodeMembership;
+use lattica_engine::{CodeMembership, DecodeError};
 
 use super::decode::{self, EXHAUSTIVE_CEILING, Strategy, SyndromeTable};
 use crate::wire;
@@ -26,25 +25,31 @@ use crate::{CodecError, ConfigError};
 ///
 /// The engine's [`CodeMembership::cardinality`] returns a `u64`, so a code's
 /// dimension is representable only below 64; Hamming order 7 already has
-/// dimension 120, and the ceiling lands at `r = 6` (dimension 57).
+/// dimension 120, and the ceiling lands at `r = 6` (dimension 57, length 64).
 pub const HAMMING_MAX_ORDER: u32 = 6;
 
 /// Largest order the first-order Reed–Muller constructor accepts.
 ///
-/// `RM(1, m)` has `m + 1` dimensions and the default strategy is exhaustive,
-/// so the codebook ceiling is what binds.
-pub const REED_MULLER_MAX_ORDER: u32 = decode::EXHAUSTIVE_CEILING_LOG - 1;
+/// Bounded by [`BINARY_MAX_LENGTH`] (`2^10 = 1024`). Note that `RM(1, 10)` is
+/// valid as a binary code whereas Construction A requires `n + k <= MAX_DIM`
+/// (`1024`), so lifting to [`LatticeA`](crate::LatticeA) tops out at `m = 9`.
+pub const REED_MULLER_MAX_ORDER: u32 = 10;
 
-/// A binary linear code `[n, k]`, ready to be lifted to a lattice.
+/// Largest code length (and caller generator row count) admitted by
+/// [`BinaryCode`].
+pub const BINARY_MAX_LENGTH: usize = 1024;
+
+/// A binary linear code `[n, k]`, ready to be lifted to Construction A.
 ///
 /// The generator is full-rank `k × n`; the parity matrix is `(n − k) × n`
-/// spanning the dual code, so membership is `H·xᵀ = 0` with no elimination
-/// at query time. Hamming families additionally carry their syndrome table.
+/// spanning the dual code, so membership is `H·xᵀ = 0` with no elimination and
+/// no allocation at query time. Hamming families additionally carry their
+/// syndrome table.
 ///
 /// # Examples
 ///
 /// ```
-/// use lattice_engine::{CodeMembership, ConstructionA};
+/// use lattica_engine::{CodeMembership, ConstructionA};
 /// use latticode::BinaryCode;
 ///
 /// // The [8, 4, 4] extended Hamming code, exhaustive decode.
@@ -68,8 +73,6 @@ pub struct BinaryCode {
     parity: BitMatrix,
     syndrome: Option<SyndromeTable>,
     strategy: Strategy,
-    dimension: usize,
-    length: usize,
 }
 
 impl BinaryCode {
@@ -83,7 +86,7 @@ impl BinaryCode {
     /// # Errors
     ///
     /// [`ConfigError::UnsupportedOrder`] unless `2 ≤ r ≤ 6`, and
-    /// [`ConfigError::Geometry`] if the underlying allocator rejects the
+    /// [`ConfigError::Capacity`] if the underlying allocator rejects the
     /// geometry.
     pub fn hamming(r: u32) -> Result<Self, ConfigError> {
         Self::hamming_family(r, false)
@@ -92,8 +95,7 @@ impl BinaryCode {
     /// The extended Hamming `[2^r, 2^r − r − 1, 4]` code, syndrome decoding.
     ///
     /// Built from [`BinaryCode::hamming`] by appending the overall-parity
-    /// column that makes every generator row even-weight — the property
-    /// Construction B requires of its feedstock.
+    /// column that makes every generator row even-weight.
     ///
     /// # Errors
     ///
@@ -110,9 +112,8 @@ impl BinaryCode {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::UnsupportedOrder`] unless `1 ≤ m ≤ 19` (the codebook
-    /// ceiling binds: `2^(m+1) ≤ 2^20`), and [`ConfigError::Geometry`] on
-    /// allocator rejection.
+    /// [`ConfigError::UnsupportedOrder`] unless `1 ≤ m ≤ 10`, and
+    /// [`ConfigError::Capacity`] on allocator rejection.
     pub fn reed_muller1(m: u32) -> Result<Self, ConfigError> {
         if !(1..=REED_MULLER_MAX_ORDER).contains(&m) {
             return Err(ConfigError::UnsupportedOrder {
@@ -122,7 +123,7 @@ impl BinaryCode {
         }
         let length = 1usize << m;
         let dimension = m as usize + 1;
-        let mut generator = BitMatrix::zeros(dimension, length).map_err(geometry)?;
+        let mut generator = BitMatrix::zeros(dimension, length)?;
         for t in 0..length {
             generator.set(0, t, true);
             for i in 1..=m as usize {
@@ -135,8 +136,6 @@ impl BinaryCode {
             parity,
             syndrome: None,
             strategy: Strategy::Exhaustive,
-            dimension,
-            length,
         })
     }
 
@@ -144,22 +143,37 @@ impl BinaryCode {
     ///
     /// The generator may have dependent or duplicated rows; it is reduced to
     /// a full-rank basis first (the code is the row space, which rank
-    /// reduction preserves exactly), and the reduced basis is what
+    /// reduction preserves), and the reduced basis is what
     /// [`BinaryCode::generator`] returns and what the frozen message↔row
     /// convention refers to.
     ///
     /// # Errors
     ///
     /// [`ConfigError::Degenerate`] for zero columns,
-    /// [`ConfigError::ParameterTooLarge`] when the rank exceeds 63 (the
-    /// cardinality's representable range), [`ConfigError::CodebookTooLarge`]
-    /// when the codebook exceeds the exhaustive ceiling, and
-    /// [`ConfigError::Geometry`] on allocator rejection.
+    /// [`ConfigError::ParameterTooLarge`] when columns or rows exceed
+    /// [`BINARY_MAX_LENGTH`] or the rank exceeds 63,
+    /// [`ConfigError::CodebookTooLarge`] when the codebook exceeds the
+    /// exhaustive ceiling, [`ConfigError::WorkBudgetTooLarge`] when
+    /// `length * 2^rank` exceeds
+    /// [`EXHAUSTIVE_WORK_CEILING`](super::EXHAUSTIVE_WORK_CEILING), and
+    /// [`ConfigError::Capacity`] on allocator rejection.
     pub fn from_generator(generator: BitMatrix) -> Result<Self, ConfigError> {
-        if generator.cols() == 0 {
+        let (rows, cols) = (generator.rows(), generator.cols());
+        if cols == 0 {
             return Err(ConfigError::Degenerate);
         }
-        let (rows, cols) = (generator.rows(), generator.cols());
+        if cols > BINARY_MAX_LENGTH {
+            return Err(ConfigError::ParameterTooLarge {
+                value: cols,
+                max: BINARY_MAX_LENGTH,
+            });
+        }
+        if rows > BINARY_MAX_LENGTH {
+            return Err(ConfigError::ParameterTooLarge {
+                value: rows,
+                max: BINARY_MAX_LENGTH,
+            });
+        }
         let mut scratch = PleScratch::new();
         let ple = Ple::decompose(generator, &mut scratch);
         let rank = ple.rank();
@@ -169,30 +183,23 @@ impl BinaryCode {
                 max: 63,
             });
         }
-        if 1u128 << rank > EXHAUSTIVE_CEILING {
-            return Err(ConfigError::CodebookTooLarge {
-                codewords: 1u128 << rank,
-                ceiling: EXHAUSTIVE_CEILING,
-            });
-        }
+        check_exhaustive_budget(cols, rank)?;
 
-        // Reduce to the full-rank basis in reduced echelon form.
-        let mut eliminated = BitMatrix::zeros(rows, cols).map_err(geometry)?;
+        // Reduce to the full-rank basis in reduced row echelon form.
+        let mut eliminated = BitMatrix::zeros(rows, cols)?;
         ple.rref_into(&mut eliminated);
-        let row_words = cols.div_ceil(64);
-        let mut packed = Vec::with_capacity(rank * row_words);
+        let row_bytes = cols.div_ceil(8);
+        let mut packed = Vec::with_capacity(rank * row_bytes);
         for row in 0..rank {
             packed.extend_from_slice(eliminated.row(row));
         }
-        let generator = BitMatrix::from_rows(rank, cols, &packed).map_err(geometry)?;
+        let generator = BitMatrix::from_rows(rank, cols, &packed)?;
         let parity = dual_of(&generator)?;
         Ok(Self {
             generator,
             parity,
             syndrome: None,
             strategy: Strategy::Exhaustive,
-            dimension: rank,
-            length: cols,
         })
     }
 
@@ -200,15 +207,10 @@ impl BinaryCode {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::CodebookTooLarge`] when the codebook exceeds the
-    /// exhaustive ceiling.
+    /// [`ConfigError::CodebookTooLarge`] or [`ConfigError::WorkBudgetTooLarge`]
+    /// when the code exceeds the exhaustive ceilings.
     pub fn with_strategy_exhaustive(mut self) -> Result<Self, ConfigError> {
-        if 1u128 << self.dimension > EXHAUSTIVE_CEILING {
-            return Err(ConfigError::CodebookTooLarge {
-                codewords: 1u128 << self.dimension,
-                ceiling: EXHAUSTIVE_CEILING,
-            });
-        }
+        check_exhaustive_budget(self.length(), self.dimension())?;
         self.strategy = Strategy::Exhaustive;
         Ok(self)
     }
@@ -217,8 +219,8 @@ impl BinaryCode {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::StrategyUnavailable`]: the coset-leader table is known
-    /// in closed form only for the Hamming families.
+    /// [`ConfigError::StrategyUnavailable`]: the coset-leader table is provided
+    /// only for the Hamming families.
     pub fn with_strategy_syndrome(mut self) -> Result<Self, ConfigError> {
         if self.syndrome.is_none() {
             return Err(ConfigError::StrategyUnavailable);
@@ -229,73 +231,69 @@ impl BinaryCode {
 
     /// The code length `n`.
     #[must_use]
-    pub fn length(&self) -> usize {
-        self.length
+    pub const fn length(&self) -> usize {
+        self.generator.cols()
     }
 
     /// The code dimension `k`.
     #[must_use]
-    pub fn dimension(&self) -> usize {
-        self.dimension
+    pub const fn dimension(&self) -> usize {
+        self.generator.rows()
     }
 
     /// The active decode strategy.
     #[must_use]
-    pub fn strategy(&self) -> Strategy {
+    pub const fn strategy(&self) -> Strategy {
         self.strategy
     }
 
     /// Whether the active decoder provably minimizes the cost table — the
     /// maximum-likelihood label of the engine's seam contract.
     #[must_use]
-    pub fn is_maximum_likelihood(&self) -> bool {
+    pub const fn is_maximum_likelihood(&self) -> bool {
         matches!(self.strategy, Strategy::Exhaustive)
     }
 
-    /// The minimum Hamming distance, computed from the codebook.
+    /// The minimum Hamming distance of nonzero codewords, computed by Gray-order
+    /// enumeration.
     ///
-    /// Exhaustive over all `2^k` codewords, so it is offered for the
-    /// families this crate ships (dimensions in the tens at most) and not
-    /// something to call in a loop.
+    /// Returns `Ok(None)` for the zero code (`dimension == 0`), which has no
+    /// nonzero codeword.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::CodebookTooLarge`] if the codebook is beyond the
-    /// exhaustive ceiling.
-    pub fn minimum_distance(&self) -> Result<u32, ConfigError> {
-        if 1u128 << self.dimension > EXHAUSTIVE_CEILING {
-            return Err(ConfigError::CodebookTooLarge {
-                codewords: 1u128 << self.dimension,
-                ceiling: EXHAUSTIVE_CEILING,
-            });
+    /// [`ConfigError::CodebookTooLarge`] or [`ConfigError::WorkBudgetTooLarge`]
+    /// if the code is beyond the exhaustive ceilings.
+    pub fn minimum_distance(&self) -> Result<Option<usize>, ConfigError> {
+        let (k, n) = (self.dimension(), self.length());
+        check_exhaustive_budget(n, k)?;
+        if k == 0 {
+            return Ok(None);
         }
-        let mut words = vec![0u64; self.length.div_ceil(64)];
-        let mut minimum = u32::try_from(self.length).unwrap_or(u32::MAX);
-        for message in 1u64..(1 << self.dimension) {
-            words.fill(0);
-            for row in 0..self.dimension {
-                if message >> row & 1 == 1 {
-                    for (w, &word) in self.generator.row(row).iter().enumerate() {
-                        words[w] ^= word;
-                    }
-                }
+        let mut codeword = vec![0u8; n.div_ceil(8)];
+        let mut minimum = n;
+        let codewords = 1usize << k;
+        for step in 1..codewords {
+            let row = step.trailing_zeros() as usize;
+            for (dst, &src) in codeword.iter_mut().zip(self.generator.row(row)) {
+                *dst ^= src;
             }
-            let weight: u32 = words.iter().map(|w| w.count_ones()).sum();
+            let weight: usize = codeword.iter().map(|byte| byte.count_ones() as usize).sum();
             minimum = minimum.min(weight);
         }
-        Ok(minimum)
+        Ok(Some(minimum))
     }
 
     /// The full-rank generator matrix, `k × n`, one codeword basis vector
     /// per row.
     #[must_use]
-    pub fn generator(&self) -> &BitMatrix {
+    pub const fn generator(&self) -> &BitMatrix {
         &self.generator
     }
 
     /// The parity-check matrix, `(n − k) × n`, rows spanning the dual code.
     #[must_use]
-    pub fn parity(&self) -> &BitMatrix {
+    pub const fn parity(&self) -> &BitMatrix {
         &self.parity
     }
 
@@ -326,35 +324,37 @@ impl BinaryCode {
     /// assert_eq!(out, vec![1, 0, 1, 0, 1, 0, 1]);
     /// ```
     pub fn encode_into(&self, message: &[u64], out: &mut [u32]) -> Result<(), CodecError> {
-        let words_needed = self.dimension.div_ceil(64);
+        let dim = self.dimension();
+        let len = self.length();
+        let words_needed = dim.div_ceil(64);
         if message.len() != words_needed {
             return Err(CodecError::LengthMismatch {
                 expected: words_needed,
                 got: message.len(),
             });
         }
-        if out.len() != self.length {
+        if out.len() != len {
             return Err(CodecError::LengthMismatch {
-                expected: self.length,
+                expected: len,
                 got: out.len(),
             });
         }
         for (word_index, &word) in message.iter().enumerate() {
             let base = word_index * 64;
-            let top = (self.dimension - base).min(64);
+            let top = (dim - base).min(64);
             if top < 64 {
                 let stray = word >> top;
                 if stray != 0 {
                     let bit = base + top + stray.trailing_zeros() as usize;
                     return Err(CodecError::MessageBits {
                         bit,
-                        dimension: self.dimension,
+                        dimension: dim,
                     });
                 }
             }
         }
         out.fill(0);
-        for row in 0..self.dimension {
+        for row in 0..dim {
             if message[row / 64] >> (row % 64) & 1 == 1 {
                 decode::xor_row_into(&self.generator, row, out);
             }
@@ -362,26 +362,36 @@ impl BinaryCode {
         Ok(())
     }
 
-    /// Encodes a message given as a single `u128`, dimension at most 128.
+    /// Encodes a message given as a single `u128`, validating all 128 bits.
     ///
-    /// The word-form convenience of [`BinaryCode::encode_into`]; bits at or
-    /// above the dimension must still be clear.
+    /// Any set bit at or above [`dimension`](Self::dimension) — including bits
+    /// `64..128` when `dimension <= 64`, or any nonzero `message` when
+    /// `dimension == 0` — is rejected with [`CodecError::MessageBits`] without
+    /// modifying `out`.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::ParameterTooLarge`] when the dimension exceeds 128,
-    /// and [`CodecError::MessageBits`] for stray high bits.
+    /// [`CodecError::LengthMismatch`] when `out` has the wrong length, and
+    /// [`CodecError::MessageBits`] for any set bit at or above `dimension`.
     pub fn encode_u128(&self, message: u128, out: &mut [u32]) -> Result<(), CodecError> {
-        if self.dimension > 128 {
-            return Err(ConfigError::ParameterTooLarge {
-                value: self.dimension,
-                max: 128,
-            }
-            .into());
+        let dim = self.dimension();
+        let len = self.length();
+        if out.len() != len {
+            return Err(CodecError::LengthMismatch {
+                expected: len,
+                got: out.len(),
+            });
+        }
+        let stray = message >> dim;
+        if stray != 0 {
+            let bit = dim + stray.trailing_zeros() as usize;
+            return Err(CodecError::MessageBits {
+                bit,
+                dimension: dim,
+            });
         }
         let words = [message as u64, (message >> 64) as u64];
-        let words = &words[..self.dimension.div_ceil(64)];
-        self.encode_into(words, out)
+        self.encode_into(&words[..dim.div_ceil(64)], out)
     }
 
     /// The Hamming families' shared construction.
@@ -410,7 +420,7 @@ impl BinaryCode {
         debug_assert_eq!(values.len(), n_plain);
 
         // G = [I | A^T]: row i carries e_i and the bits of its check value.
-        let mut generator = BitMatrix::zeros(k, n_plain).map_err(geometry)?;
+        let mut generator = BitMatrix::zeros(k, n_plain)?;
         for (i, &value) in values.iter().enumerate().take(k) {
             generator.set(i, i, true);
             for bit in 0..r {
@@ -421,7 +431,7 @@ impl BinaryCode {
         }
 
         // H = [A | I]: one row per check bit.
-        let mut parity = BitMatrix::zeros(r, n_plain).map_err(geometry)?;
+        let mut parity = BitMatrix::zeros(r, n_plain)?;
         for (t, &value) in values.iter().enumerate() {
             for bit in 0..r {
                 if value >> bit & 1 == 1 {
@@ -440,16 +450,14 @@ impl BinaryCode {
                     values,
                 }),
                 strategy: Strategy::Syndrome,
-                dimension: k,
-                length: n_plain,
             });
         }
 
         // Extended: overall-parity column on G, all-ones row on H, a zero
         // check value at the last position.
         let n_ext = n_plain + 1;
-        let mut ext_generator = BitMatrix::zeros(k, n_ext).map_err(geometry)?;
-        let mut ext_parity = BitMatrix::zeros(r + 1, n_ext).map_err(geometry)?;
+        let mut ext_generator = BitMatrix::zeros(k, n_ext)?;
+        let mut ext_parity = BitMatrix::zeros(r + 1, n_ext)?;
         for (i, &value) in values.iter().enumerate().take(k) {
             let mut weight = 0u32;
             for bit in 0..r {
@@ -480,8 +488,6 @@ impl BinaryCode {
                 values: ext_values,
             }),
             strategy: Strategy::Syndrome,
-            dimension: k,
-            length: n_ext,
         })
     }
 }
@@ -492,32 +498,31 @@ impl CodeMembership for BinaryCode {
     }
 
     fn length(&self) -> usize {
-        self.length
+        self.length()
     }
 
     fn cardinality(&self) -> u64 {
-        debug_assert!(self.dimension <= 63);
-        1 << self.dimension
+        debug_assert!(self.dimension() <= 63);
+        1 << self.dimension()
     }
 
     fn contains(&self, residues: &[u32]) -> bool {
-        if residues.len() != self.length || residues.iter().any(|&r| r > 1) {
+        if residues.len() != self.length() || residues.iter().any(|&r| r > 1) {
             return false;
         }
-        let mut words = vec![0u64; self.length.div_ceil(64)];
-        if wire::pack_bits(residues, &mut words).is_err() {
-            return false;
-        }
-        // Membership is H · x^T == 0, one parity per dual row; no
-        // elimination at query time.
+        // Membership is H · x^T == 0 evaluated directly over prepared
+        // dual rows: zero heap allocation and no elimination at query time.
         for row in 0..self.parity.rows() {
-            let mut parity = false;
-            for (w, &word) in self.parity.row(row).iter().enumerate() {
-                if (word & words[w]).count_ones() % 2 == 1 {
-                    parity = !parity;
+            let mut parity = 0u32;
+            for (byte_index, &byte) in self.parity.row(row).iter().enumerate() {
+                let mut bits = byte;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    parity ^= residues[byte_index * 8 + bit];
+                    bits &= bits - 1;
                 }
             }
-            if parity {
+            if parity != 0 {
                 return false;
             }
         }
@@ -538,18 +543,37 @@ impl CodeMembership for BinaryCode {
     }
 }
 
+fn check_exhaustive_budget(length: usize, dimension: usize) -> Result<(), ConfigError> {
+    if dimension > decode::EXHAUSTIVE_CEILING_LOG as usize {
+        let codewords = 1u128 << dimension;
+        return Err(ConfigError::CodebookTooLarge {
+            codewords,
+            ceiling: EXHAUSTIVE_CEILING,
+        });
+    }
+    let codewords = 1u128 << dimension;
+    let work = (length as u128).saturating_mul(codewords);
+    if work > decode::EXHAUSTIVE_WORK_CEILING {
+        return Err(ConfigError::WorkBudgetTooLarge {
+            work,
+            ceiling: decode::EXHAUSTIVE_WORK_CEILING,
+        });
+    }
+    Ok(())
+}
+
 /// The dual code of a full-rank `k × n` generator, as `(n − k) × n` rows.
 ///
-/// The kernel basis comes from `gfm`'s one elimination (one basis vector per
-/// kernel *column*); this transpose is the only shape change.
+/// The right-kernel basis comes from `gfm`'s one elimination (one basis vector
+/// per kernel *column*); transposing gives the parity rows.
 fn dual_of(generator: &BitMatrix) -> Result<BitMatrix, ConfigError> {
     let (rows, cols) = (generator.rows(), generator.cols());
     let mut scratch = PleScratch::new();
     let ple = Ple::decompose(generator.clone(), &mut scratch);
     debug_assert_eq!(ple.rank(), rows, "generator is full rank by construction");
-    let mut kernel = BitMatrix::zeros(cols, cols - rows).map_err(geometry)?;
-    ple.kernel_into(&mut kernel);
-    let mut dual = BitMatrix::zeros(cols - rows, cols).map_err(geometry)?;
+    let mut kernel = BitMatrix::zeros(cols, cols - rows)?;
+    ple.right_kernel_into(&mut kernel);
+    let mut dual = BitMatrix::zeros(cols - rows, cols)?;
     for column in 0..(cols - rows) {
         for i in 0..cols {
             if kernel.get(i, column) {
@@ -558,10 +582,4 @@ fn dual_of(generator: &BitMatrix) -> Result<BitMatrix, ConfigError> {
         }
     }
     Ok(dual)
-}
-
-/// Maps the bit-matrix allocator's geometry rejection into the codec
-/// vocabulary.
-fn geometry(err: gfm::GeometryError) -> ConfigError {
-    ConfigError::Geometry(err)
 }

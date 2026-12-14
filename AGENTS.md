@@ -1,74 +1,112 @@
-# AGENTS.md
+# AGENTS.md — `latticode`
 
-Working rules for `latticode`: the operational summary of how the crate is
-built and tested.
+Crate-local operating guide for `latticode` (shared ecosystem rules live in
+root `AGENTS.md`, `RULES.md`, and `CONTRIBUTING.md`). User-facing scope and
+examples live in `README.md`; this file does not repeat them.
 
-## What this crate is
+- **Public measurements:** `BENCHMARKS.md`
+- **Release notes and migration:** `CHANGELOG.md`
+- **Unsafe residue ledger:** `UNSAFE.md`
+- **Branch model & release flow:** `CONTRIBUTING.md` (branch → `v0` → `main`)
 
-The lattice-codec layer: Constructions A–D as channel codes, the code
-families that feed them, the message↔coset wire format, and the
-nested-lattice modem. A codec shell — it computes no lattice facts and
-decides no lattice points.
+---
 
-> `latticode` is a codec, not a library of mathematics. Lattice arithmetic —
-> bases, Gram matrices, exact integer linear algebra, reduction, the
-> code-free Construction A/D generators — comes from `lattica`. Every
-> selection of a lattice point from a real target — nearest, listed,
-> maximum-likelihood, `mod Λ`, dithered shaping — comes from
-> `lattice-engine`. GF(2)/GF(2^m) code algebra comes from `gfm` and `fgf`.
-> This crate owns the code families, the codeword↔lattice mapping,
-> Constructions A–D as channel codecs, rate adaptation, and the
-> message↔coset wire format. It contains no `unsafe` and no SIMD.
+## Scope & Tooling Quick Start
 
-## Hard rules
+`latticode` owns binary code family adapters (`BinaryCode`), the frozen
+message↔codeword/residue wire format, binary Construction A lifts (`LatticeA`),
+Erez–Zamir self-similar nested-lattice modems (`VoronoiCodec`), deterministic
+dithering (`DitherStream`), and gain accounting (`nominal_coding_gain`).
+Constructions B–D and non-binary families are deferred beyond `0.1.0`.
 
-1. **No geometry, no decisions.** Lattice facts come from `lattica`; point
-   decisions from `lattice-engine`. The only integer algebra here is stack
-   assembly fed to `lattica::int::hnf`. A nearest-point loop in this crate
-   duplicates frozen tie rules — the worst defect available to it.
-2. **The code↔lattice map is wire.** Representation maps, residue
-   conventions, coset ordering, level order, and the dither stream are
-   formats guarded by fingerprint tests. Changing one is a version break,
-   not a refactor.
-3. **Decoder honesty.** Maximum likelihood is claimed only by provably
-   minimizing decoders; everything else is labeled bounded-distance with its
-   radius.
-4. **Decision paths: add, subtract, multiply, compare, round.** No
-   `mul_add`, no transcendentals, nothing whose result could differ across
-   platforms, on any path that selects a point or a codeword. Reporting
-   statistics may use anything; they never feed a decode decision.
-5. **No `unsafe`, no SIMD, no new dependencies.** `forbid(unsafe_code)` at
-   the root; CI fails on an undeclared dependency.
-6. **Bounded work.** Codebook ceilings and enumeration budgets are config,
-   never infinity; exhaustion is a typed error, never an approximate answer.
-7. **Zero steady-state allocation**, proven by the counting global
-   allocator, not asserted.
-8. **Published constants are tests, not stored values.** Determinants,
-   norms, kissing numbers, gains — recomputed from `lattica`, asserted
-   against literature. A hardcoded invariant makes the test circular.
+Exact lattice algebra comes from `lattica`; real-vector lattice decisions and
+`mod Λ` come from `lattica-engine`; GF(2) bit matrices come from `gfm`. Never
+implement nearest-point lattice searches, floating-point matrix inversion, or
+crate-owned SIMD kernels here.
 
-## Testing
+Run all build, test, and benchmark commands on a remote compute node (`U1`);
+run `just --list` for the exact recipe surface:
 
-A test whose expected value came from this crate's own output is not a test.
-Oracles are: brute-force cost and distance loops written independently in
-`tests/oracles.rs`; `lattica`'s exact census and determinant; the engine's
-enumerators; and published constants and lattice identities (Conway–Sloane,
-Forney, Erez–Zamir). Wire fixtures are format — moving a file is fine,
-changing an expected value is a version break. Where point identity is
-tie-dependent, assert on distances under translation and negation.
+- `just doctor` — verify required tools and MSRV (`1.93`, edition 2024).
+- `just test [ARGS]` — run tests with `cargo-nextest` (plus doctests).
+- `just validate` / `just validate <check>` — full PR gate or a single check
+  (`lint`, `doc`, `deps`, `features`, `miri`, `coverage`, `msrv`, `cross`,
+  `gate`, `package`).
+- `just bench <mode> [ARGS]` — Criterion and `perf` modes (run under
+  `etale-bench`, pinned to `ETALE_CORE`, per `B2`).
 
-## Commands
+---
 
-```sh
-cargo test --all-features
-cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
-```
+## Closed Public Module Surface (`A1`, `A2`)
 
-## Release gate
+As an explicitly curated exception matching `lattica` and `lattica-engine`, the
+crate root re-exports primary types while submodules remain the canonical paths:
 
-`cargo run --release --example e8_modem` must reproduce the published
-`0.6539 dB` `E_8` shaping gain through this crate's modem, within tolerance.
-If the measured gain leaves the band, something is broken — the tolerance
-cannot be widened to pass.
+| Module | Holds |
+| --- | --- |
+| crate root | Curated re-exports of `Gains`, `nominal_coding_gain`, `LatticeA`, `DitherStream`, `CodecError`, `ConfigError`, `BinaryCode`, `Strategy`, `ModemScratch`, `VoronoiCodec`, `mmse_alpha` |
+| `account` | `Gains`, `nominal_coding_gain` |
+| `construction` | `LatticeA` (submodule `a` is private) |
+| `dither` | `DitherStream` |
+| `error` | `ConfigError`, `CodecError` |
+| `family` | `BinaryCode`, `Strategy`, `BINARY_MAX_LENGTH`, `HAMMING_MAX_ORDER`, `REED_MULLER_MAX_ORDER`, `EXHAUSTIVE_CEILING`, `EXHAUSTIVE_CEILING_LOG`, `EXHAUSTIVE_WORK_CEILING` (submodules `binary`, `decode` are private) |
+| `modem` | `VoronoiCodec`, `ModemScratch`, `mmse_alpha`, `LEADER_BOUND_MAX` |
+| `wire` | `binary_modulus`, `pack_bits`, `unpack_bits` |
+
+`internals` is intentionally absent (`K5` does not require one); stable APIs
+expose no backend dispatch details (`A2`).
+
+---
+
+## Error Classification (`A3`)
+
+Following the lattice vertical (`lattica` and `lattica-engine`), `latticode`
+reports configuration limits and runtime buffer/slice/domain errors through
+typed `Result` variants (`ConfigError` and `CodecError`) rather than panics, so
+rejected calls are observable without unwinding.
+
+| Check | Class |
+| --- | --- |
+| Family order / length / row / exhaustive ceiling or work budget violation | `Result`: `ConfigError::{UnsupportedOrder, Degenerate, ParameterTooLarge, CodebookTooLarge, WorkBudgetTooLarge}` |
+| Invalid modem modulus, scale mismatch, or leader bound (`M·S > 2^48`) | `Result`: `ConfigError::{UnsupportedModulus, UnsupportedScale, LeaderBoundExceeded}` |
+| Syndrome-mode `LatticeA` passed to `VoronoiCodec::from_lattice_a` | `Result`: `ConfigError::RequiresMaximumLikelihood` |
+| Zero dither seed or mixed zero dither state | `Result`: `ConfigError::{ZeroSeed, ZeroDitherState}` |
+| Bit-matrix allocation rejection or upstream lattice rejection | `Result`: `ConfigError::{Capacity, Lattice}` |
+| Caller buffer or slice length mismatch | `Result`: `CodecError::LengthMismatch` |
+| Invalid SNR or non-finite explicit alpha | `Result`: `CodecError::{InvalidSnr, InvalidAlpha}` |
+| Out-of-range coset index, signed residue, or stray message bits | `Result`: `CodecError::{CosetIndexOutOfRange, ResidueOutOfRange, MessageBits}` |
+| Quantizer emission outside configured fine basis | `Result`: `CodecError::NotInLattice` |
+| Quantizer / callback decode or finiteness failure | `Result`: `CodecError::Decode(DecodeError)` |
+| Structural enumeration failure or Gram determinant overflow | `Result`: `CodecError::{Enumeration(EnumerationError), Lattice(LatticeError)}` |
+| `NaN` or overflowing cost sums in `CodeMembership::decode_costs` | `Result`: `DecodeError::{NonFinite, CoordinateOutOfRange}` |
+| Internal unreachable invariant | `debug_assert!` only |
+
+---
+
+## Dependencies, Limits, Wire Format & Gates
+
+- **Dependencies (`U5`):** Direct runtime dependencies are exact-pinned
+  `lattica = "=1.2.0"`, `lattica-engine = "=0.1.0"`, and `gfm = "=2.2.3"`
+  (`default-features = false`, `gfm/std`). Default `simd` forwards cleanly to
+  `lattica/simd`, `lattica-engine/simd`, and `gfm/simd`. Never depend directly
+  on `fgf`, `linear-code`, or `rand`.
+- **Resource bounds:** `HAMMING_MAX_ORDER = 6`, `REED_MULLER_MAX_ORDER = 10`,
+  `BINARY_MAX_LENGTH = 1024`, `EXHAUSTIVE_CEILING = 2^20`,
+  `EXHAUSTIVE_WORK_CEILING = 2^25`, `LatticeA` stacked rows `n + k <= lattica::int::MAX_DIM`
+  (`1024`), `VoronoiCodec` index `M^dim <= u128::MAX` and `M·S <= 2^48`.
+- **Frozen wire formats:**
+  - `wire` canonical membership / centered transmission rules and word bit order.
+  - `family` generator conventions and little-endian `u·G` message mapping
+    (FNV-1a pins in `tests/integration/wire.rs`).
+  - `dither` frozen `xorshift64*` + splitmix64 draws (fingerprints in
+    `tests/integration/modem.rs`).
+  - `modem` Cartan-aligned `e8_scaled()` basis in `VoronoiCodec::e8`.
+- **Transactionality & zero alloc (`A4`):** `VoronoiCodec::dither_into` updates
+  `DitherStream` and `out` only on success; `decode_batch_with_alpha_into`
+  commits caller buffers only after every vector decodes and certifies via
+  `CoordinateMap::coordinates_in`; `tests/zero_alloc.rs` proves steady-state
+  zero allocation under a per-item `Counting` `GlobalAlloc`.
+- **Coverage & release gates (`U7`, `B1–B5`):** `COV_IGNORE = ""` at `>= 95%`
+  line coverage. `just validate gate` runs `examples/e8_modem` and
+  `examples/construction_a_awgn` — both must pass strict `5 * SE` shaping
+  bounds and noiseless/high-SNR decode gates without widening tolerances.

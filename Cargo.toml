@@ -2,35 +2,44 @@
 name = "latticode"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 license = "MIT"
-publish = false
-description = "Lattice codes from Constructions A-D: codes, coset formats, and the nested-lattice modem over the AWGN channel."
+description = "Binary Construction A lattice codes and exact self-similar nested-lattice modems over AWGN."
 repository = "https://github.com/nanithefkuc/latticode"
 readme = "README.md"
-exclude = ["/.github", "/.plans"]
+keywords = ["lattice", "coding-theory", "fec", "awgn", "modem"]
+categories = ["algorithms", "mathematics", "encoding"]
+# Package only the library, tests, benchmarks, examples, and release docs.
+# Repository tooling (`scripts/`, `.github/`) stays outside.
+include = [
+    "/src/**",
+    "/tests/**",
+    "/benches/**",
+    "/examples/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
 
 [features]
-# Unstable implementation APIs (stage counters, dispatch counters, scratch
-# types), for benchmarking and downstream experimentation. Not a
-# compatibility promise.
-internals = []
+default = ["simd"]
+# Forward SIMD acceleration to lower layers (`latticode` itself owns no SIMD).
+simd = ["lattica/simd", "lattica-engine/simd", "gfm/simd"]
 
 [dependencies]
-# Lattice arithmetic: bases, Gram matrices, exact integer linear algebra,
-# Z_q, nested pairs, named lattices, and the code-free Construction A/D
-# generators. Pinned to the same revision lattice-engine pins, so cargo
-# resolves one copy.
-lattica = { git = "https://github.com/nanithefkuc/lattica", rev = "6178a525a34956af8d6c6eff54347bc76d23936e" }
-# Every lattice-point decision: the Quantizer seam, Construction A decoding
-# through CodeMembership, mod-Lambda shaping, enumerators, BW_16/Leech ML.
-lattice-engine = { git = "https://github.com/nanithefkuc/lattice-engine", rev = "0bddaaba8b86f2e800b3d39797a36c0f2f1629f5" }
-# GF(2)/GF(2^m) code algebra (BitMatrix, structured generators). Pinned to
-# gfm's main revision, whose own fgf pin matches ours, so one copy resolves.
-gfm = { git = "https://github.com/nanithefkuc/gfm", rev = "f16e1a27887c7d1ceda849e093166daaa64c09d4" }
-# Field arithmetic for the GF(2^m) -> Z_{2^m} representation maps. Pinned to
-# gfm's own rev so one copy resolves.
-fgf = { git = "https://github.com/nanithefkuc/fgf", rev = "d0e331cec2e6ae5645e529597fa913db467a44cd" }
+# Exact lattice arithmetic, bases, Gram matrices, Construction A HNF, transforms.
+lattica = { version = "=1.2.0", default-features = false }
+# Quantizer seam, Construction A soft-decision decoder, mod-Lambda shaping, Scaled.
+lattica-engine = { version = "=0.1.0", default-features = false }
+# GF(2) dense bit-matrix storage and PLE elimination.
+gfm = { version = "=2.2.3", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "codec"
+harness = false
 
 [lints.rust]
 missing_docs = "deny"
@@ -51,6 +60,11 @@ opt-level = 1
 lto = "off"
 debug = "line-tables-only"
 
+[profile.profiling]
+inherits = "release"
+debug = true
+lto = "thin"
+
 [package.metadata.docs.rs]
-all-features = true
+features = ["simd"]
 rustdoc-args = ["--cfg", "docsrs"]

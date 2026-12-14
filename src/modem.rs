@@ -1,9 +1,9 @@
-//! The nested-lattice modem (Erez–Zamir), over a self-similar pair
+//! The nested-lattice modem (Erez–Zamir) over a self-similar pair
 //! `Λ_s = M·Λ_f`.
 //!
 //! ```text
-//! fine lattice      Λ_f (any engine Quantizer, with its real generator)
-//! shaping lattice   Λ_s = M · Λ_f, through the engine's Scaled
+//! fine lattice      Λ_f (Quantizer paired with exact ScaledBasis<i64>)
+//! shaping lattice   Λ_s = M · Λ_f, through lattica_engine::Scaled
 //! codebook          Λ_f / Λ_s, of size M^dim
 //! encode            t = leader(message) in basis coordinates
 //!                   x = (t − d) mod Λ_s
@@ -11,244 +11,381 @@
 //!                   t̂ = Q_Λf(y′),  message = coords(t̂) mod M
 //! ```
 //!
-//! The dither `d` is uniform over the shaping Voronoi region: the stream's
-//! unit draws are laid on the shaping *parallelepiped* (`u·M·B`) and folded
-//! by `mod Λ_s` — a spread covering exactly one fundamental cell, which is
-//! what the fold needs for uniformity. An ambient cube would not do: at
-//! `M = 4` it sits strictly inside one cell, the fold would be the
-//! identity, and the dither would not be uniform at all.
+//! # Exact coordinates and scale discipline
 //!
-//! # The message format
+//! [`VoronoiCodec`] requires both a positive power-of-two shaping modulus `M`
+//! and a positive power-of-two quantizer output scale `S_q` matching
+//! `basis.denominator_sq() == S_q²`, paired with `M · max_j Σ_i |A_ij| <= 2^48`.
+//! At decode time, the engine returns `S_q · v` and the prepared
+//! [`CoordinateMap<i64>`] recovers exact integer basis coordinates directly
+//! from `S_q · v` relative to the integer numerator matrix `A = S_q · B` —
+//! without floating-point matrix inversion or rounding, and with zero heap
+//! allocation in steady state.
 //!
-//! A message is a vector of residues `c mod M` over the fine lattice's
-//! basis coordinates, read as a little-endian base-`M` integer for the
-//! `u128` forms. Two points of `Λ_f` are in the same coset of `M·Λ_f`
-//! exactly when their basis coordinates agree modulo `M`, so the residue
-//! vector *is* the coset label — no enumeration order needs to be shared,
-//! only the basis and the modulus. `lattica`'s `Nested` coset
-//! representatives cover the same classes; the tests check the bijection.
-//!
-//! # Arithmetic discipline
-//!
-//! The coordinate transforms are multiply and add in fixed order, and the
-//! final rounding is ties-away-from-zero implemented exactly as the engine
-//! implements it (truncation, an exact subtraction, a comparison against a
-//! half) — never `f64::round`, whose availability the engine deliberately
-//! does not depend on. `α` is one IEEE division of channel parameters per
-//! call, applied to the received vector as one multiply and one add per
-//! coordinate: every operation on the decision path is correctly rounded
-//! and platform-independent.
+//! Note on generic [`VoronoiCodec::from_scaled_basis`]: coordinate
+//! certification rejects points outside `Λ_f`, but cannot prove by itself that
+//! a caller-supplied [`Quantizer`] minimizes Euclidean distance or covers every
+//! point of `Λ_f`. Paired constructors ([`VoronoiCodec::zn`],
+//! [`VoronoiCodec::dn`], [`VoronoiCodec::e8`], [`VoronoiCodec::from_lattice_a`])
+//! uphold those geometric guarantees by construction.
 
-// Bounded counts (dimension, message digits) and lattice coordinates narrow
-// between integer types; generator entries widen into `f64` exactly once at
-// construction. Every conversion below is on a value whose bound is known.
-#![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
-#![allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
+// Bounded dimensions and validated exact integer numerators/modulus convert
+// cleanly under `LEADER_BOUND_MAX = 2^48 < 2^53` and `modulus^dim <= u128::MAX`.
+#![allow(clippy::as_conversions, clippy::cast_precision_loss)]
 
-use lattice_engine::{Quantizer, Scaled, mod_lattice, nearest_batch};
+use lattica::basis::{CoordinateMap, ScaledBasis};
+use lattica::named::{d_n_basis, e8_scaled, zn_basis};
+use lattica_engine::{
+    ConstructionA, Dn, DnPlus, Quantizer, Scaled, Scratch, Zn, e8, mod_lattice, nearest_batch,
+};
 
+use crate::construction::LatticeA;
 use crate::dither::DitherStream;
+use crate::family::BinaryCode;
 use crate::{CodecError, ConfigError};
 
-/// The MMSE scaling `α = SNR / (1 + SNR)`, the frozen formula.
+/// Largest accepted product `M · max_j Σ_i |A_ij|` for exact binary64
+/// coset-leader numerators.
+pub const LEADER_BOUND_MAX: u128 = 1u128 << 48;
+
+/// Computes the MMSE channel scaling factor `α = SNR / (1 + SNR)`.
 ///
-/// The inflated-lattice step: applied to the received vector before the
-/// modulo, it turns the channel into modulo-lattice additive noise with
-/// variance `PN/(P+N)` instead of `N`. One division of parameters, once per
-/// decoded word.
-#[must_use]
-pub fn mmse_alpha(snr: f64) -> f64 {
-    snr / (1.0 + snr)
-}
-
-/// Records one batch dispatch on this thread. Compiled to nothing unless the
-/// `internals` feature is on, so the hot path pays for it only when a test
-/// or benchmark is watching.
-#[inline]
-fn note_dispatch() {
-    #[cfg(feature = "internals")]
-    DISPATCHES.with(|count| count.set(count.get() + 1));
-}
-
-#[cfg(feature = "internals")]
-thread_local! {
-    static DISPATCHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-/// Unstable batch-dispatch instrumentation, behind the `internals` feature.
+/// Maps `0.0` (including `-0.0`) to `0.0`, finite positive SNR to
+/// `snr / (1.0 + snr)`, and `+∞` (the noiseless limit) to `1.0`.
 ///
-/// The modem routes every batch decode through
-/// [`nearest_batch`]; this counts how many
-/// such dispatches it has made on the current thread, so a test can prove a
-/// batch of `n` vectors is one dispatch rather than `n` per-vector decodes.
-/// Not a compatibility promise.
-#[cfg(feature = "internals")]
-pub mod internals {
-    /// The number of batch dispatches on this thread since the last reset.
-    #[must_use]
-    pub fn dispatch_count() -> u64 {
-        super::DISPATCHES.with(core::cell::Cell::get)
+/// # Errors
+///
+/// [`CodecError::InvalidSnr`] when `snr` is negative, `-∞`, or `NaN`.
+pub fn mmse_alpha(snr: f64) -> Result<f64, CodecError> {
+    if snr.is_nan() || snr < 0.0 {
+        return Err(CodecError::InvalidSnr { snr });
     }
-
-    /// Resets this thread's batch-dispatch counter to zero.
-    pub fn reset_dispatch_count() {
-        super::DISPATCHES.with(|count| count.set(0));
+    if snr == 0.0 {
+        return Ok(0.0);
     }
+    if snr.is_infinite() {
+        return Ok(1.0);
+    }
+    Ok(snr / (1.0 + snr))
 }
 
-/// A nested-lattice modem over `Λ_f` shaped by `M · Λ_f`.
+/// A self-similar nested-lattice modem over `Λ_f` shaped by `M · Λ_f`.
 #[derive(Debug, Clone)]
 pub struct VoronoiCodec<Q> {
     fine: Q,
+    basis: ScaledBasis<i64>,
+    coord_map: CoordinateMap<i64>,
+    /// Row-major `dim × dim` ambient real generator `A / scale`.
+    real_basis: Vec<f64>,
     dim: usize,
-    /// The fine quantizer's output scale: engine outputs are `scale · v`.
     scale: i64,
-    /// The shaping modulus `M`, a power of two (exact `Scaled` division).
-    modulus: u128,
-    /// The codebook size `M^dim`, validated to fit a message index.
+    modulus: i64,
     codebook: u128,
-    /// The fine lattice's real generator, row-major `dim × dim`.
-    generator: Vec<f64>,
-    /// The cached inverse of the generator, row-major.
-    inverse: Vec<f64>,
 }
 
-/// Caller-owned working buffers for the modem.
+/// Caller-owned working buffers for [`VoronoiCodec`].
 ///
-/// One scratch serves any configuration of at most its capacity; steady
-/// state allocates nothing.
+/// One scratch serves any modem configuration up to its warmed capacity;
+/// steady state allocates nothing.
 #[derive(Debug, Clone, Default)]
 pub struct ModemScratch {
+    unit_draws: Vec<f64>,
     shifted: Vec<f64>,
     folded: Vec<f64>,
     raw: Vec<f64>,
     decoded: Vec<i64>,
-    /// Flat batch planes, strided by the dimension, for the batch decode
-    /// path: shifted-and-folded input and the engine's decoded output.
+    coords: Vec<i64>,
     shifted_plane: Vec<f64>,
     folded_plane: Vec<f64>,
     decoded_plane: Vec<i64>,
-    engine: lattice_engine::Scratch,
+    coords_plane: Vec<i64>,
+    engine: Scratch,
 }
 
 impl ModemScratch {
-    /// Buffers for modems of dimension up to `dim`.
+    /// Buffers sized for single-vector operations up to dimension `dim`.
     #[must_use]
     pub fn new(dim: usize) -> Self {
         Self {
+            unit_draws: vec![0.0; dim],
             shifted: vec![0.0; dim],
             folded: vec![0.0; dim],
             raw: vec![0.0; dim],
             decoded: vec![0; dim],
-            shifted_plane: vec![0.0; dim],
-            folded_plane: vec![0.0; dim],
-            decoded_plane: vec![0; dim],
-            engine: lattice_engine::Scratch::new(dim),
+            coords: vec![0; dim],
+            shifted_plane: Vec::new(),
+            folded_plane: Vec::new(),
+            decoded_plane: Vec::new(),
+            coords_plane: Vec::new(),
+            engine: Scratch::new(dim),
         }
     }
 
-    /// Grows to the requested dimension, once.
+    /// Grows single-vector working buffers to at least `dim` without shrinking
+    /// previously warmed batch planes.
     fn ensure(&mut self, dim: usize) {
+        if self.unit_draws.len() < dim {
+            self.unit_draws.resize(dim, 0.0);
+        }
         if self.shifted.len() < dim {
-            *self = Self::new(dim);
+            self.shifted.resize(dim, 0.0);
+        }
+        if self.folded.len() < dim {
+            self.folded.resize(dim, 0.0);
+        }
+        if self.raw.len() < dim {
+            self.raw.resize(dim, 0.0);
+        }
+        if self.decoded.len() < dim {
+            self.decoded.resize(dim, 0);
+        }
+        if self.coords.len() < dim {
+            self.coords.resize(dim, 0);
         }
     }
 
-    /// Grows the flat batch planes to hold `count` vectors of `dim`
-    /// coordinates, once.
-    fn ensure_batch(&mut self, dim: usize, count: usize) {
+    /// Grows flat batch planes to at least `span` coordinates (`count * dim`).
+    fn ensure_batch(&mut self, dim: usize, span: usize) {
         self.ensure(dim);
-        let needed = dim * count;
-        if self.shifted_plane.len() < needed {
-            self.shifted_plane = vec![0.0; needed];
-            self.folded_plane = vec![0.0; needed];
-            self.decoded_plane = vec![0; needed];
+        if self.shifted_plane.len() < span {
+            self.shifted_plane.resize(span, 0.0);
+        }
+        if self.folded_plane.len() < span {
+            self.folded_plane.resize(span, 0.0);
+        }
+        if self.decoded_plane.len() < span {
+            self.decoded_plane.resize(span, 0);
+        }
+        if self.coords_plane.len() < span {
+            self.coords_plane.resize(span, 0);
         }
     }
 }
 
-impl<Q: Quantizer> VoronoiCodec<Q> {
-    /// Builds the self-similar modem: fine lattice `Λ_f` given by its
-    /// decoder and its real generator (row-major, rows = basis vectors),
-    /// shaped by `M · Λ_f`.
-    ///
-    /// `M` must be a power of two so the engine's `Scaled` division stays
-    /// exact, and `M^dim` must fit the `u128` message index.
+impl VoronoiCodec<Zn> {
+    /// Paired self-similar modem over the integer lattice `Z^dim` shaped by
+    /// `M · Z^dim`.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::UnsupportedModulus`] for `M < 2` or a non-power-of-two
-    /// `M`; [`ConfigError::Degenerate`] for a zero dimension or a singular
-    /// generator; [`ConfigError::ParameterTooLarge`] when `M^dim` overflows
-    /// the message index; [`ConfigError::DimensionMismatch`] when the
-    /// generator is not `dim²` entries.
-    pub fn self_similar(fine: Q, generator: &[f64], modulus: i64) -> Result<Self, ConfigError> {
+    /// [`ConfigError::Degenerate`] when `dim == 0`, and any configuration
+    /// error enforced by [`VoronoiCodec::from_scaled_basis`].
+    pub fn zn(dim: usize, modulus: i64) -> Result<Self, ConfigError> {
+        if dim == 0 {
+            return Err(ConfigError::Degenerate);
+        }
+        let fine = Zn::new(dim)?;
+        let basis = ScaledBasis::new(zn_basis::<i64>(dim)?, 1)?;
+        Self::from_scaled_basis(fine, basis, modulus)
+    }
+}
+
+impl VoronoiCodec<Dn> {
+    /// Paired self-similar modem over the checkerboard lattice `D_dim` shaped
+    /// by `M · D_dim` (`dim >= 3`).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Degenerate`] when `dim < 3`, and any configuration error
+    /// enforced by [`VoronoiCodec::from_scaled_basis`].
+    pub fn dn(dim: usize, modulus: i64) -> Result<Self, ConfigError> {
+        if dim < 3 {
+            return Err(ConfigError::Degenerate);
+        }
+        let fine = Dn::new(dim)?;
+        let basis = ScaledBasis::new(d_n_basis::<i64>(dim)?, 1)?;
+        Self::from_scaled_basis(fine, basis, modulus)
+    }
+}
+
+impl VoronoiCodec<DnPlus> {
+    /// Paired self-similar modem over `E_8` (`D_8^+`) in the Cartan-aligned
+    /// [`lattica::named::e8_scaled`] presentation, shaped by `M · E_8`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::UnsupportedModulus`] or
+    /// [`ConfigError::LeaderBoundExceeded`] when `modulus` is outside the
+    /// supported range.
+    pub fn e8(modulus: i64) -> Result<Self, ConfigError> {
+        Self::from_scaled_basis(e8(), e8_scaled::<i64>()?, modulus)
+    }
+}
+
+impl VoronoiCodec<ConstructionA<BinaryCode>> {
+    /// Paired self-similar modem over a maximum-likelihood Construction A
+    /// lattice [`LatticeA`], shaped by `M · Λ_A`.
+    ///
+    /// Rejects bounded-distance syndrome configurations because Voronoi shaping
+    /// requires exact nearest-point decoding.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::RequiresMaximumLikelihood`] if `lattice` uses a
+    /// bounded-distance syndrome decoder, or any configuration error enforced
+    /// by [`VoronoiCodec::from_scaled_basis`].
+    pub fn from_lattice_a(lattice: LatticeA, modulus: i64) -> Result<Self, ConfigError> {
+        if !lattice.is_maximum_likelihood() {
+            return Err(ConfigError::RequiresMaximumLikelihood);
+        }
+        let (quantizer, basis) = lattice.into_parts();
+        let basis = ScaledBasis::new(basis, 1)?;
+        Self::from_scaled_basis(quantizer, basis, modulus)
+    }
+}
+
+impl<Q: Quantizer> VoronoiCodec<Q> {
+    /// Builds a self-similar modem from a [`Quantizer`] and an exact
+    /// [`ScaledBasis<i64>`] for the same fine lattice `Λ_f`, shaped by `M · Λ_f`.
+    ///
+    /// # Caller obligations
+    ///
+    /// The caller must pair `fine` and `basis` honestly:
+    /// - `fine` must decide nearest points of the exact lattice generated by
+    ///   `basis.numerator() / sqrt(basis.denominator_sq())` (not a strict
+    ///   sublattice or an unspecified approximate decoder).
+    /// - `fine.dim()` and `fine.scale()` must remain constant across calls, and
+    ///   `fine.nearest` must emit integer coordinates in multiples of
+    ///   `fine.scale()`.
+    ///
+    /// At runtime, [`VoronoiCodec`] certifies that every decoded point lies in
+    /// `basis`, rejecting non-lattice points with [`CodecError::NotInLattice`].
+    ///
+    /// # Errors
+    ///
+    /// - [`ConfigError::Degenerate`] when `fine.dim() == 0`.
+    /// - [`ConfigError::DimensionMismatch`] when `basis.numerator()` is not
+    ///   square of order `fine.dim()`.
+    /// - [`ConfigError::UnsupportedScale`] when `fine.scale()` is not a
+    ///   positive power of two or `fine.scale()^2 != basis.denominator_sq()`.
+    /// - [`ConfigError::UnsupportedModulus`] when `modulus < 2` or not a power
+    ///   of two.
+    /// - [`ConfigError::ParameterTooLarge`] when `M^dim` overflows `u128`.
+    /// - [`ConfigError::Lattice`] when `basis.numerator()` is singular or its
+    ///   exact coordinate elimination overflows.
+    /// - [`ConfigError::LeaderBoundExceeded`] when `M · max_j Σ_i |A_ij|`
+    ///   exceeds [`LEADER_BOUND_MAX`].
+    pub fn from_scaled_basis(
+        fine: Q,
+        basis: ScaledBasis<i64>,
+        modulus: i64,
+    ) -> Result<Self, ConfigError> {
         let dim = fine.dim();
         if dim == 0 {
             return Err(ConfigError::Degenerate);
         }
-        if modulus < 2 || !u64::try_from(modulus).is_ok_and(u64::is_power_of_two) {
-            return Err(ConfigError::UnsupportedModulus {
-                q: u32::try_from(modulus).unwrap_or(u32::MAX),
-            });
-        }
-        if generator.len() != dim * dim {
+        if basis.numerator().count() != dim {
             return Err(ConfigError::DimensionMismatch {
-                expected: dim * dim,
-                got: generator.len(),
+                expected: dim,
+                got: basis.numerator().count(),
             });
         }
-        let modulus = modulus as u128;
-        let mut codebook = 1u128;
-        for _ in 0..dim {
-            codebook = codebook
-                .checked_mul(modulus)
-                .ok_or(ConfigError::ParameterTooLarge {
-                    value: dim,
-                    max: 127,
-                })?;
+        if basis.numerator().ambient_dim() != dim {
+            return Err(ConfigError::DimensionMismatch {
+                expected: dim,
+                got: basis.numerator().ambient_dim(),
+            });
         }
-        let inverse = invert(generator, dim).ok_or(ConfigError::Degenerate)?;
+
         let scale = fine.scale();
+        let denominator_sq = basis.denominator_sq();
+        if scale <= 0
+            || !u64::try_from(scale).is_ok_and(u64::is_power_of_two)
+            || denominator_sq <= 0
+            || i128::from(scale).checked_mul(i128::from(scale)) != Some(i128::from(denominator_sq))
+        {
+            return Err(ConfigError::UnsupportedScale {
+                scale,
+                denominator_sq,
+            });
+        }
+
+        if modulus < 2 || !u64::try_from(modulus).is_ok_and(u64::is_power_of_two) {
+            return Err(ConfigError::UnsupportedModulus { modulus });
+        }
+
+        let modulus_bits = modulus.trailing_zeros() as usize;
+        let max_dim = 127 / modulus_bits;
+        if dim > max_dim {
+            return Err(ConfigError::ParameterTooLarge {
+                value: dim,
+                max: max_dim,
+            });
+        }
+        let codebook = 1u128 << (modulus_bits * dim);
+
+        let coord_map = basis.numerator().coordinate_map()?;
+
+        let matrix = basis.numerator().as_matrix();
+        let mut max_col_l1 = 0u128;
+        for col in 0..dim {
+            let mut col_l1 = 0u128;
+            for row in 0..dim {
+                let abs = u128::from(matrix.get(row, col).unsigned_abs());
+                col_l1 = col_l1.saturating_add(abs);
+            }
+            max_col_l1 = max_col_l1.max(col_l1);
+        }
+        let modulus_u128 = u128::from(modulus.unsigned_abs());
+        let bound = modulus_u128.saturating_mul(max_col_l1);
+        if bound > LEADER_BOUND_MAX {
+            return Err(ConfigError::LeaderBoundExceeded {
+                bound,
+                max: LEADER_BOUND_MAX,
+            });
+        }
+
+        let scale_f = scale as f64;
+        let mut real_basis = Vec::with_capacity(dim * dim);
+        for row in 0..dim {
+            for col in 0..dim {
+                real_basis.push(matrix.get(row, col) as f64 / scale_f);
+            }
+        }
+
         Ok(Self {
             fine,
+            basis,
+            coord_map,
+            real_basis,
             dim,
             scale,
             modulus,
             codebook,
-            generator: generator.to_vec(),
-            inverse,
         })
     }
 
     /// The fine lattice's decoder.
     #[must_use]
-    pub fn fine(&self) -> &Q {
+    pub const fn fine(&self) -> &Q {
         &self.fine
+    }
+
+    /// The exact scaled numerator basis paired with this modem.
+    #[must_use]
+    pub const fn basis(&self) -> &ScaledBasis<i64> {
+        &self.basis
     }
 
     /// The lattice dimension.
     #[must_use]
-    pub fn dim(&self) -> usize {
+    pub const fn dim(&self) -> usize {
         self.dim
     }
 
     /// The shaping modulus `M`.
     #[must_use]
-    pub fn modulus(&self) -> i64 {
-        i64::try_from(self.modulus).unwrap_or(i64::MAX)
+    pub const fn modulus(&self) -> i64 {
+        self.modulus
     }
 
     /// The codebook size `M^dim`.
     #[must_use]
-    pub fn codebook(&self) -> u128 {
+    pub const fn codebook(&self) -> u128 {
         self.codebook
     }
 
     /// The code rate in bits per dimension: `log2(M)`.
-    ///
-    /// A reporting quantity; the logarithm lives here, off the decision
-    /// paths.
     #[must_use]
     pub fn rate(&self) -> f64 {
         (self.modulus as f64).log2()
@@ -259,122 +396,79 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
     ///
     /// # Errors
     ///
-    /// [`CodecError::CosetIndexOutOfRange`] when the index is at or above
-    /// the codebook size; [`CodecError::LengthMismatch`] when `out` is not
-    /// the dimension.
+    /// [`CodecError::LengthMismatch`] when `out` is not [`dim`](Self::dim), and
+    /// [`CodecError::CosetIndexOutOfRange`] when `message >= codebook`. `out` is
+    /// untouched on failure.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn message_residues_into(&self, message: u128, out: &mut [i64]) -> Result<(), CodecError> {
-        if out.len() != self.dim {
-            return Err(CodecError::LengthMismatch {
-                expected: self.dim,
-                got: out.len(),
-            });
-        }
+        self.check_dim(out.len())?;
         if message >= self.codebook {
             return Err(CodecError::CosetIndexOutOfRange {
                 index: message,
                 count: self.codebook,
             });
         }
+        let modulus_u128 = u128::from(self.modulus.unsigned_abs());
         let mut rest = message;
         for slot in out.iter_mut() {
-            *slot = (rest % self.modulus) as i64;
-            rest /= self.modulus;
+            *slot = (rest % modulus_u128) as i64;
+            rest /= modulus_u128;
         }
         Ok(())
     }
 
-    /// The message index of a residue vector.
+    /// The message index of a canonical residue vector in `[0, M)^dim`.
     ///
     /// # Errors
     ///
-    /// [`CodecError::LengthMismatch`] when `residues` is not the dimension,
-    /// and [`CodecError::ResidueOutOfRange`] for a residue outside
-    /// `[0, M)`.
+    /// [`CodecError::LengthMismatch`] when `residues` is not [`dim`](Self::dim),
+    /// and [`CodecError::ResidueOutOfRange`] for any residue outside `[0, M)`.
     pub fn residues_message(&self, residues: &[i64]) -> Result<u128, CodecError> {
-        if residues.len() != self.dim {
-            return Err(CodecError::LengthMismatch {
-                expected: self.dim,
-                got: residues.len(),
-            });
-        }
-        let modulus = i128::from(i64::try_from(self.modulus).unwrap_or(i64::MAX));
-        let mut index = 0u128;
-        let mut place = 1u128;
+        self.check_dim(residues.len())?;
         for &residue in residues {
-            if !(0..modulus).contains(&i128::from(residue)) {
+            if residue < 0 || residue >= self.modulus {
                 return Err(CodecError::ResidueOutOfRange {
-                    found: residue.unsigned_abs() as u32,
-                    modulus: self.modulus() as u32,
+                    found: residue,
+                    modulus: self.modulus,
                 });
             }
-            index += u128::try_from(residue).unwrap_or(0) * place;
-            place *= self.modulus;
+        }
+        // Horner from the most significant digit avoids multiplying past M^dim <= 2^127.
+        let modulus_u128 = u128::from(self.modulus.unsigned_abs());
+        let mut index = 0u128;
+        for &residue in residues.iter().rev() {
+            index = index * modulus_u128 + u128::from(residue.unsigned_abs());
         }
         Ok(index)
     }
 
-    /// The ambient leader of a message's coset: the residue digits laid on
-    /// the generator.
+    /// The ambient coset leader `Σ r_i · B_i` for `message`.
     ///
-    /// Any coset representative would do — the modulo in
-    /// [`encode_into`](VoronoiCodec::encode_into) folds whatever it is
-    /// given — so the format picks the cheapest: `t = Σ r_i · B_i`.
+    /// Numerators are accumulated in exact `i128` under the validated
+    /// [`LEADER_BOUND_MAX`] envelope before dividing once by the power-of-two
+    /// `scale`.
     ///
     /// # Errors
     ///
-    /// [`CodecError::CosetIndexOutOfRange`] when the index is at or above
-    /// the codebook size; [`CodecError::LengthMismatch`] when `out` is not
-    /// the dimension. `out` is untouched on failure.
+    /// [`CodecError::LengthMismatch`] when `out` is not [`dim`](Self::dim), and
+    /// [`CodecError::CosetIndexOutOfRange`] when `message >= codebook`. `out` is
+    /// untouched on failure.
     pub fn coset_leader_into(&self, message: u128, out: &mut [f64]) -> Result<(), CodecError> {
-        if out.len() != self.dim {
-            return Err(CodecError::LengthMismatch {
-                expected: self.dim,
-                got: out.len(),
-            });
-        }
-        if message >= self.codebook {
-            return Err(CodecError::CosetIndexOutOfRange {
-                index: message,
-                count: self.codebook,
-            });
-        }
-        out.fill(0.0);
+        self.check_dim(out.len())?;
         self.leader_onto(message, out)
     }
 
-    /// The leader computation over a zeroed buffer of the right length.
-    fn leader_onto(&self, message: u128, out: &mut [f64]) -> Result<(), CodecError> {
-        if message >= self.codebook {
-            return Err(CodecError::CosetIndexOutOfRange {
-                index: message,
-                count: self.codebook,
-            });
-        }
-        let mut rest = message;
-        for row in self.generator.chunks_exact(self.dim) {
-            let digit = (rest % self.modulus) as f64;
-            rest /= self.modulus;
-            if digit == 0.0 {
-                continue;
-            }
-            for (dst, &entry) in out.iter_mut().zip(row) {
-                *dst += digit * entry;
-            }
-        }
-        Ok(())
-    }
-
-    /// Draws one dither vector, uniform over the shaping Voronoi region,
-    /// from the stream.
+    /// Draws one dither vector uniform over the shaping Voronoi region.
     ///
-    /// The stream's unit draws are laid on the shaping parallelepiped
-    /// (`u · M · B`, one draw per basis vector, basis order) and folded by
-    /// `mod Λ_s`. Draw order is part of the format.
+    /// The stream's unit draws are scaled by `M` onto the shaping
+    /// parallelepiped via [`lattica::kernel::transform`] and folded by
+    /// `mod Λ_s`. On any failure, both `out` and `stream` are left untouched so
+    /// peers remain synchronized.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Decode`] as the engine's modulo reports it;
-    /// [`CodecError::LengthMismatch`] when `out` is not the dimension.
+    /// [`CodecError::LengthMismatch`] when `out` is not [`dim`](Self::dim), and
+    /// [`CodecError::Decode`] or [`CodecError::Lattice`] if folding fails.
     pub fn dither_into(
         &self,
         stream: &mut DitherStream,
@@ -384,31 +478,38 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         self.check_dim(out.len())?;
         scratch.ensure(self.dim);
         let ModemScratch {
+            unit_draws,
             raw,
             folded,
             engine,
             ..
         } = scratch;
-        let raw = &mut raw[..self.dim];
-        raw.fill(0.0);
-        for row in self.generator.chunks_exact(self.dim) {
-            let scaled = stream.next_unit() * self.modulus as f64;
-            for (dst, &entry) in raw.iter_mut().zip(row) {
-                *dst += scaled * entry;
-            }
+
+        let mut local = stream.clone();
+        let modulus_f = self.modulus as f64;
+        for slot in &mut unit_draws[..self.dim] {
+            *slot = local.next_unit() * modulus_f;
         }
-        self.mod_shaping(raw, &mut folded[..self.dim], engine)?;
+        lattica::kernel::transform(
+            &self.real_basis,
+            self.dim,
+            self.dim,
+            &unit_draws[..self.dim],
+            &mut raw[..self.dim],
+        )
+        .map_err(|err| CodecError::Lattice(err.into()))?;
+        self.mod_shaping(&raw[..self.dim], &mut folded[..self.dim], engine)?;
         out.copy_from_slice(&folded[..self.dim]);
+        *stream = local;
         Ok(())
     }
 
-    /// Encodes: `x = (t − d) mod Λ_s`.
+    /// Encodes a message and dither: `x = (leader(message) − d) mod Λ_s`.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Decode`] as the engine's modulo reports it (non-finite
-    /// or out-of-range coordinates), plus the errors of
-    /// [`VoronoiCodec::coset_leader_into`]. On failure `out` is untouched.
+    /// [`CodecError::CosetIndexOutOfRange`], [`CodecError::LengthMismatch`],
+    /// and [`CodecError::Decode`] from shaping. `out` is untouched on failure.
     pub fn encode_into(
         &self,
         message: u128,
@@ -426,7 +527,6 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
             ..
         } = scratch;
         let leader = &mut raw[..self.dim];
-        leader.fill(0.0);
         self.leader_onto(message, leader)?;
         for (slot, &d) in leader.iter_mut().zip(dither) {
             *slot -= d;
@@ -436,18 +536,14 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         Ok(())
     }
 
-    /// Decodes: `y′ = (α·y + d) mod Λ_s`, `t̂ = Q_Λf(y′)`, message =
-    /// `coords(t̂) mod M`.
-    ///
-    /// `coords_out` receives the decoded lattice point's basis coordinates
-    /// (the message's residues are that vector mod `M`), for diagnostics
-    /// and format proofs.
+    /// Decodes using MMSE scaling from `snr`: `y′ = (α·y + d) mod Λ_s`,
+    /// `t̂ = Q_Λf(y′)`, certified basis coordinates and message `coords(t̂) mod M`.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Decode`] from the engine's modulo or decoder (finite
-    /// and range validation happens there), plus the buffer checks. On
-    /// failure the outputs are untouched.
+    /// [`CodecError::InvalidSnr`], [`CodecError::LengthMismatch`],
+    /// [`CodecError::Decode`], [`CodecError::Lattice`], or
+    /// [`CodecError::NotInLattice`]. Outputs are untouched on failure.
     pub fn decode_into(
         &self,
         snr: f64,
@@ -456,19 +552,18 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         coords_out: &mut [i64],
         scratch: &mut ModemScratch,
     ) -> Result<u128, CodecError> {
-        self.decode_with_alpha_into(mmse_alpha(snr), y, dither, coords_out, scratch)
+        let alpha = mmse_alpha(snr)?;
+        self.decode_with_alpha_into(alpha, y, dither, coords_out, scratch)
     }
 
-    /// Decodes with an explicit scaling factor, for sweeps and analysis.
-    ///
-    /// `alpha = 1` is plain lattice decoding; the MMSE value comes from
-    /// [`mmse_alpha`].
+    /// Decodes using an explicit finite scaling factor `alpha`.
     ///
     /// # Errors
     ///
-    /// As [`VoronoiCodec::decode_into`]: [`CodecError::Decode`] from the
-    /// engine's modulo or decoder, plus the buffer checks. Outputs are
-    /// untouched on failure.
+    /// [`CodecError::InvalidAlpha`] when `alpha` is non-finite, plus
+    /// [`CodecError::LengthMismatch`], [`CodecError::Decode`],
+    /// [`CodecError::Lattice`], or [`CodecError::NotInLattice`]. `coords_out`
+    /// is untouched on failure.
     pub fn decode_with_alpha_into(
         &self,
         alpha: f64,
@@ -477,6 +572,9 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         coords_out: &mut [i64],
         scratch: &mut ModemScratch,
     ) -> Result<u128, CodecError> {
+        if !alpha.is_finite() {
+            return Err(CodecError::InvalidAlpha { alpha });
+        }
         self.check_dim(y.len())?;
         self.check_dim(dither.len())?;
         self.check_dim(coords_out.len())?;
@@ -485,6 +583,7 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
             shifted,
             folded,
             decoded,
+            coords,
             engine,
             ..
         } = scratch;
@@ -492,38 +591,33 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         for (slot, (&received, &d)) in shifted[..self.dim]
             .iter_mut()
             .zip(y.iter().zip(dither.iter()))
-            .take(self.dim)
         {
             *slot = alpha * received + d;
         }
         self.mod_shaping(&shifted[..self.dim], &mut folded[..self.dim], engine)?;
         self.fine
-            .nearest(&folded[..self.dim], &mut decoded[..self.dim], engine)
-            .map_err(CodecError::from)?;
-
-        // Coordinates and message via the shared, order-fixed reduction, so
-        // the batch path is bit-identical to the per-vector one.
-        let message = self.coords_and_message(&decoded[..self.dim], coords_out);
+            .nearest(&folded[..self.dim], &mut decoded[..self.dim], engine)?;
+        let certified = self
+            .coord_map
+            .coordinates_in(&decoded[..self.dim], &mut coords[..self.dim])?
+            .ok_or(CodecError::NotInLattice)?;
+        let message = self.coords_to_message(certified);
+        coords_out.copy_from_slice(certified);
         Ok(message)
     }
 
-    /// Decodes a batch of received vectors, routing the fine nearest-point
-    /// step through the engine's
-    /// [`nearest_batch`] so its kernel
-    /// dispatch fires at the engine's crossover (8 vectors). One dispatch
-    /// per call, not one per vector.
+    /// Decodes a flat batch of received vectors transactionally using MMSE
+    /// scaling from `snr`, routing the fine nearest-point step once through
+    /// [`lattica_engine::nearest_batch`].
     ///
-    /// `y`, `dither`, and `coords_out` are flat and strided by the
-    /// dimension; `messages_out` holds one message per vector. All four must
-    /// describe the same vector count.
+    /// Geometrically consistent empty batches (`y`, `dither`, `coords_out`, and
+    /// `messages_out` all empty) succeed after validating `snr` and slice
+    /// lengths. Any error leaves `coords_out` and `messages_out` untouched.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Decode`] from the engine's modulo or decoder, plus
-    /// [`CodecError::LengthMismatch`] when the buffers do not agree on a
-    /// whole number of dimension-sized vectors. Outputs are untouched on a
-    /// length failure; a mid-batch decode failure follows the engine's
-    /// partial-write contract.
+    /// As [`VoronoiCodec::decode_into`] and
+    /// [`VoronoiCodec::decode_batch_with_alpha_into`].
     pub fn decode_batch_into(
         &self,
         snr: f64,
@@ -533,23 +627,23 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         messages_out: &mut [u128],
         scratch: &mut ModemScratch,
     ) -> Result<(), CodecError> {
-        self.decode_batch_with_alpha_into(
-            mmse_alpha(snr),
-            y,
-            dither,
-            coords_out,
-            messages_out,
-            scratch,
-        )
+        let alpha = mmse_alpha(snr)?;
+        self.decode_batch_with_alpha_into(alpha, y, dither, coords_out, messages_out, scratch)
     }
 
-    /// Batch decode with an explicit scaling factor; see
-    /// [`decode_batch_into`](VoronoiCodec::decode_batch_into) and
-    /// [`decode_with_alpha_into`](VoronoiCodec::decode_with_alpha_into).
+    /// Batch decode with an explicit finite scaling factor `alpha`,
+    /// transactionally committing `coords_out` and `messages_out` only after
+    /// all vectors in the batch decode and certify in `basis`.
     ///
     /// # Errors
     ///
-    /// As [`decode_batch_into`](VoronoiCodec::decode_batch_into).
+    /// [`CodecError::InvalidAlpha`] for non-finite `alpha`,
+    /// [`CodecError::LengthMismatch`] for mismatched or ragged flat buffers,
+    /// [`CodecError::Decode`] from folding or nearest-point search,
+    /// [`CodecError::Lattice`] from exact coordinate overflow, and
+    /// [`CodecError::NotInLattice`] if any vector falls outside `basis`.
+    /// Caller outputs are untouched on failure (scratch contents are
+    /// unspecified).
     pub fn decode_batch_with_alpha_into(
         &self,
         alpha: f64,
@@ -559,15 +653,18 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         messages_out: &mut [u128],
         scratch: &mut ModemScratch,
     ) -> Result<(), CodecError> {
+        if !alpha.is_finite() {
+            return Err(CodecError::InvalidAlpha { alpha });
+        }
         let dim = self.dim;
-        if y.is_empty() || !y.len().is_multiple_of(dim) {
+        if !y.len().is_multiple_of(dim) {
             return Err(CodecError::LengthMismatch {
-                expected: dim,
+                expected: y.len().div_ceil(dim) * dim,
                 got: y.len(),
             });
         }
         let count = y.len() / dim;
-        let span = count * dim;
+        let span = y.len();
         if dither.len() != span {
             return Err(CodecError::LengthMismatch {
                 expected: span,
@@ -586,73 +683,93 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
                 got: messages_out.len(),
             });
         }
-        scratch.ensure_batch(dim, count);
+        if count == 0 {
+            return Ok(());
+        }
+
+        scratch.ensure_batch(dim, span);
         let ModemScratch {
             shifted_plane,
             folded_plane,
             decoded_plane,
+            coords_plane,
             engine,
             ..
         } = scratch;
         let shifted = &mut shifted_plane[..span];
         let folded = &mut folded_plane[..span];
         let decoded = &mut decoded_plane[..span];
+        let coords = &mut coords_plane[..span];
 
         for (slot, (&received, &d)) in shifted.iter_mut().zip(y.iter().zip(dither.iter())) {
             *slot = alpha * received + d;
         }
-        let shaping = Scaled::new(&self.fine, self.modulus()).map_err(CodecError::Lattice)?;
+        let shaping = Scaled::new(&self.fine, self.modulus)?;
         for (src, dst) in shifted.chunks_exact(dim).zip(folded.chunks_exact_mut(dim)) {
-            mod_lattice(&shaping, src, dst, engine).map_err(CodecError::from)?;
+            mod_lattice(&shaping, src, dst, engine)?;
         }
 
-        note_dispatch();
-        nearest_batch(&self.fine, folded, decoded, engine).map_err(CodecError::from)?;
+        nearest_batch(&self.fine, folded, decoded, engine)?;
 
-        for ((point, coords), message) in decoded
-            .chunks_exact(dim)
-            .zip(coords_out.chunks_exact_mut(dim))
-            .zip(messages_out.iter_mut())
-        {
-            *message = self.coords_and_message(point, coords);
+        for (point, coord_dst) in decoded.chunks_exact(dim).zip(coords.chunks_exact_mut(dim)) {
+            if self.coord_map.coordinates_in(point, coord_dst)?.is_none() {
+                return Err(CodecError::NotInLattice);
+            }
+        }
+
+        coords_out.copy_from_slice(coords);
+        for (coord_chunk, message) in coords.chunks_exact(dim).zip(messages_out.iter_mut()) {
+            *message = self.coords_to_message(coord_chunk);
         }
         Ok(())
     }
 
-    /// Recovers a decoded point's basis coordinates (into `coords_out`) and
-    /// its message index, in one fixed operation order shared by the
-    /// per-vector and batch paths.
-    ///
-    /// `decoded` is the engine output `scale · v`; coordinates are
-    /// `v · B⁻¹`, rounded with the engine's ties-away rule, and the message
-    /// is those coordinates mod `M`, little-endian.
-    fn coords_and_message(&self, decoded: &[i64], coords_out: &mut [i64]) -> u128 {
-        let scale = self.scale as f64;
-        for (j, slot) in coords_out.iter_mut().enumerate() {
-            let mut value = 0.0;
-            for (k, &component) in decoded.iter().enumerate() {
-                value += component as f64 * self.inverse[k * self.dim + j];
-            }
-            *slot = round_away(value / scale);
+    /// Computes exact coset leader into `out` (length already verified as `dim`).
+    fn leader_onto(&self, message: u128, out: &mut [f64]) -> Result<(), CodecError> {
+        if message >= self.codebook {
+            return Err(CodecError::CosetIndexOutOfRange {
+                index: message,
+                count: self.codebook,
+            });
         }
+        let modulus_u128 = u128::from(self.modulus.unsigned_abs());
+        let matrix = self.basis.numerator().as_matrix();
+        let scale_f = self.scale as f64;
+        for (col, dst) in out.iter_mut().enumerate() {
+            let mut rest = message;
+            let mut acc = 0i128;
+            for row in 0..self.dim {
+                let digit = i128::from(i64::try_from(rest % modulus_u128).expect("digit fits i64"));
+                rest /= modulus_u128;
+                if digit != 0 {
+                    acc += digit * i128::from(matrix.get(row, col));
+                }
+            }
+            *dst = acc as f64 / scale_f;
+        }
+        Ok(())
+    }
+
+    /// Converts certified integer basis coordinates into a little-endian base-`M`
+    /// coset message index in `[0, M^dim)` via Horner evaluation.
+    fn coords_to_message(&self, coords: &[i64]) -> u128 {
+        let modulus_u128 = u128::from(self.modulus.unsigned_abs());
         let mut index = 0u128;
-        let mut place = 1u128;
-        for &coordinate in coords_out.iter() {
-            let digit = coordinate.rem_euclid(self.modulus()) as u128;
-            index += digit * place;
-            place *= self.modulus;
+        for &coordinate in coords.iter().rev() {
+            let digit = coordinate.rem_euclid(self.modulus).unsigned_abs();
+            index = index * modulus_u128 + u128::from(digit);
         }
         index
     }
 
-    /// `x mod Λ_s` through the engine, on caller scratch.
+    /// `x mod Λ_s` through `lattica_engine` on caller scratch.
     fn mod_shaping(
         &self,
         x: &[f64],
         out: &mut [f64],
-        engine: &mut lattice_engine::Scratch,
+        engine: &mut Scratch,
     ) -> Result<(), CodecError> {
-        let shaping = Scaled::new(&self.fine, self.modulus()).map_err(CodecError::Lattice)?;
+        let shaping = Scaled::new(&self.fine, self.modulus)?;
         mod_lattice(&shaping, x, out, engine).map_err(CodecError::from)
     }
 
@@ -666,67 +783,4 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
         }
         Ok(())
     }
-}
-
-/// Nearest integer, ties away from zero — the engine's rule, implemented
-/// the engine's way: truncation, an exact subtraction, a comparison against
-/// a half. Never `f64::round`.
-fn round_away(value: f64) -> i64 {
-    let truncated = value as i64;
-    let remainder = value - truncated as f64;
-    if remainder >= 0.5 {
-        truncated + 1
-    } else if remainder <= -0.5 {
-        truncated - 1
-    } else {
-        truncated
-    }
-}
-
-/// Gauss–Jordan inverse with partial pivoting, or `None` when singular.
-fn invert(a: &[f64], dim: usize) -> Option<Vec<f64>> {
-    let mut work = a.to_vec();
-    let mut inverse = vec![0.0; dim * dim];
-    for i in 0..dim {
-        inverse[i * dim + i] = 1.0;
-    }
-    for col in 0..dim {
-        let pivot = (col..dim)
-            .max_by(|&i, &j| {
-                work[i * dim + col]
-                    .abs()
-                    .total_cmp(&work[j * dim + col].abs())
-            })
-            .expect("nonempty range");
-        if work[pivot * dim + col] == 0.0 {
-            return None;
-        }
-        for j in 0..dim {
-            if pivot != col {
-                work.swap(col * dim + j, pivot * dim + j);
-                inverse.swap(col * dim + j, pivot * dim + j);
-            }
-        }
-        let scale = 1.0 / work[col * dim + col];
-        for entry in &mut work[col * dim..(col + 1) * dim] {
-            *entry *= scale;
-        }
-        for entry in &mut inverse[col * dim..(col + 1) * dim] {
-            *entry *= scale;
-        }
-        for row in 0..dim {
-            if row == col {
-                continue;
-            }
-            let factor = work[row * dim + col];
-            if factor == 0.0 {
-                continue;
-            }
-            for j in 0..dim {
-                work[row * dim + j] -= factor * work[col * dim + j];
-                inverse[row * dim + j] -= factor * inverse[col * dim + j];
-            }
-        }
-    }
-    Some(inverse)
 }
