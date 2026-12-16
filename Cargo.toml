@@ -28,11 +28,11 @@ simd = ["lattica/simd", "lattica-engine/simd", "gfm/simd"]
 
 [dependencies]
 # Exact lattice arithmetic, bases, Gram matrices, Construction A HNF, transforms.
-lattica = { version = "=1.2.0", default-features = false }
+lattica = { version = "1.2.0", default-features = false }
 # Quantizer seam, Construction A soft-decision decoder, mod-Lambda shaping, Scaled.
-lattica-engine = { version = "=0.1.0", default-features = false }
+lattica-engine = { version = "0.1.0", default-features = false }
 # GF(2) dense bit-matrix storage and PLE elimination.
-gfm = { version = "=2.2.3", default-features = false, features = ["std"] }
+gfm = { version = "2.2.3", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

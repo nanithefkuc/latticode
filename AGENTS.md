@@ -85,8 +85,8 @@ rejected calls are observable without unwinding.
 
 ## Dependencies, Limits, Wire Format & Gates
 
-- **Dependencies (`U5`):** Direct runtime dependencies are exact-pinned
-  `lattica = "=1.2.0"`, `lattica-engine = "=0.1.0"`, and `gfm = "=2.2.3"`
+- **Dependencies (`U4`, `U5`):** Direct runtime dependencies use SemVer caret
+  floors: `lattica = "1.2.0"`, `lattica-engine = "0.1.0"`, and `gfm = "2.2.3"`
   (`default-features = false`, `gfm/std`). Default `simd` forwards cleanly to
   `lattica/simd`, `lattica-engine/simd`, and `gfm/simd`. Never depend directly
   on `fgf`, `linear-code`, or `rand`.
