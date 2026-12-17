@@ -1,25 +1,11 @@
 //! Release gate: the nested `E_8` lattice code through the public modem.
 //!
-//! This is the acceptance criterion of the codec layer: a decode loop that
-//! merely runs proves nothing — the test is whether the modem reproduces a
-//! **published constant**, the `0.6539 dB` shaping gain of the `E_8`
-//! Voronoi region, measured end to end through `VoronoiCodec`.
-//!
-//! ```text
-//! coding lattice   Λ_f = E_8        (engine decoder, lattica generator)
-//! shaping lattice  Λ_s = 4 · E_8    (engine Scaled)
-//! codebook         Λ_f / Λ_s, of size 4^8 = 65536
-//! encode           x = (t − d) mod Λ_s,  d = fold(stream, parallelepiped)
-//! channel          y = x + n,  n ~ N(0, σ²I)
-//! decode           y′ = (α·y + d) mod Λ_s,  α = SNR/(1+SNR)
-//!                  t̂ = Q_{Λ_f}(y′),  message = coords(t̂) mod 4
-//! ```
+//! End-to-end validation of [`VoronoiCodec::e8`] against the published
+//! `0.6539 dB` `E_8` Voronoi shaping gain, noiseless message recovery, and
+//! high-SNR AWGN decoding.
 //!
 //! Run with `cargo run --release --example e8_modem`.
 
-// A simulation converts between message indices, lattice coordinates, and
-// real samples constantly; every cast is on a small bounded value, and the
-// statistics may use any arithmetic.
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 #![allow(
     clippy::cast_precision_loss,
@@ -27,17 +13,13 @@
     clippy::too_many_lines
 )]
 
-use lattica::named::e8_generator;
-use lattice_engine::e8;
 use latticode::{DitherStream, ModemScratch, VoronoiCodec};
 
-/// Shaping scale: a power of two keeps the engine's `Scaled` division exact.
+/// Shaping scale: a power of two keeps `Scaled` division and binary64 exact.
 const M: i64 = 4;
 const DIM: usize = 8;
 
-/// xorshift64 with polar Box–Muller, for the message and noise draws — the
-/// reproducible-simulation convention. Not the dither: the dither comes
-/// from the modem's frozen `DitherStream`.
+/// xorshift64 with polar Box–Muller for test message and noise draws.
 struct Rng {
     state: u64,
     spare: Option<f64>,
@@ -84,14 +66,8 @@ impl Rng {
 }
 
 fn main() {
-    let generator = e8_generator();
-    let flat: Vec<f64> = generator
-        .iter()
-        .flat_map(|row| row.iter().copied())
-        .collect();
-    let modem = VoronoiCodec::self_similar(e8(), &flat, M)
-        .expect("E_8 decoder, generator, and a power-of-two modulus");
-    let codebook = modem.codebook() as u64;
+    let modem = VoronoiCodec::e8(M).expect("E_8 modem configuration is valid");
+    let codebook = u64::try_from(modem.codebook()).expect("M^8 fits u64");
     let mut scratch = ModemScratch::new(DIM);
     let mut dither = [0.0f64; DIM];
     let mut transmitted = [0.0f64; DIM];
@@ -145,6 +121,36 @@ fn main() {
     println!("  ultimate (sphere)           {ultimate_db:.4} dB");
     println!();
 
+    // -------------------------------------------------------------- noiseless
+    let mut decoded = [0i64; DIM];
+    let mut noiseless_errors = 0usize;
+    let noiseless_trials = 10_000usize;
+    for _ in 0..noiseless_trials {
+        let message = u128::from(rng.below(codebook));
+        modem
+            .dither_into(&mut dithers, &mut dither, &mut scratch)
+            .unwrap();
+        modem
+            .encode_into(message, &dither, &mut transmitted, &mut scratch)
+            .unwrap();
+        let recovered = modem
+            .decode_into(
+                f64::INFINITY,
+                &transmitted,
+                &dither,
+                &mut decoded,
+                &mut scratch,
+            )
+            .unwrap();
+        if recovered != message {
+            noiseless_errors += 1;
+        }
+    }
+    assert_eq!(
+        noiseless_errors, 0,
+        "noiseless E_8 round trip produced {noiseless_errors} errors"
+    );
+
     // ---------------------------------------------------------------- channel
     println!("Decoding (MMSE-scaled)");
     println!(
@@ -152,9 +158,10 @@ fn main() {
         "sigma", "SNR (dB)", "word errors"
     );
     let trials = 20_000usize;
-    let mut decoded = [0i64; DIM];
     let mut received = [0.0f64; DIM];
-    for &sigma in &[0.40f64, 0.30, 0.25, 0.20, 0.15] {
+    let sigmas = [0.40f64, 0.30, 0.25, 0.20, 0.15];
+    let mut error_counts = Vec::with_capacity(sigmas.len());
+    for &sigma in &sigmas {
         let snr = power / (sigma * sigma);
         let mut errors = 0usize;
         for _ in 0..trials {
@@ -179,13 +186,26 @@ fn main() {
 
         let snr_db = 10.0 * snr.log10();
         println!("  {sigma:>8.2}  {snr_db:>10.2}  {errors:>7} / {trials}");
+        error_counts.push(errors);
     }
     println!();
 
     // ------------------------------------------------------------------- gate
     assert!(
-        (gain_db - 0.6539).abs() < 5.0 * gain_error_db.max(0.002),
-        "shaping gain {gain_db:.4} dB is not the published 0.6539 dB"
+        error_counts.windows(2).all(|pair| pair[0] >= pair[1]),
+        "WER did not decrease with SNR: {error_counts:?}"
     );
-    println!("PASS: the modem reproduces the published E_8 shaping gain.");
+    // At sigma = 0.15 on E_8 (240 nearest neighbors at d_min = sqrt(2)), the
+    // Gaussian union bound predicts ~5.8 word errors over 20,000 trials.
+    assert!(
+        *error_counts.last().unwrap() <= 20,
+        "unexpectedly high WER at sigma=0.15: {} / {trials}",
+        error_counts.last().unwrap()
+    );
+    assert!(
+        (gain_db - 0.6539).abs() < 5.0 * gain_error_db,
+        "shaping gain {gain_db:.4} dB is outside 5*SE ({:.4} dB) of the published 0.6539 dB",
+        5.0 * gain_error_db
+    );
+    println!("PASS: the modem reproduces the published E_8 shaping gain and decodes cleanly.");
 }

@@ -1,22 +1,20 @@
 //! Construction A: the `[n, k]` binary code lifted to the lattice
 //! `Λ = 2·Z^n + lift(C)`.
 //!
-//! The generator half is `lattica`'s (`construction_a_basis`, the HNF of the
-//! stacked generator over `2·I`); the decode half is the engine's
-//! (`ConstructionA<C>` through this crate's
-//! [`CodeMembership`](lattice_engine::CodeMembership)
-//! implementation, soft costs, maximum-likelihood whenever the code's
-//! strategy is). This type owns only the pairing, the rate accounting, and
-//! the identity facts — computed, never stored (charter I10).
+//! The generator half comes from `lattica` (`construction_a_basis`, the HNF of
+//! the stacked generator over `2·I`); the decode half comes from
+//! `lattica-engine` (`ConstructionA<C>` through [`lattica_engine::CodeMembership`],
+//! soft costs, maximum-likelihood whenever the code's strategy is). All
+//! structural invariants (basis, Gram matrix, covolume, minimum norm) are
+//! derived from exact `lattica` computations rather than stored constants.
 
-// Dimensions and counts narrow into `f64` on reporting paths (rate), on
-// values bounded far below 2^53 by the families' constructors.
+// Dimensions convert to `f64` only on the reporting path `rate()`.
 #![allow(clippy::as_conversions, clippy::cast_precision_loss)]
 
 use lattica::basis::{Basis, Gram};
 use lattica::construct::construction_a_basis;
-use lattica::int::IntMatrix;
-use lattice_engine::ConstructionA;
+use lattica::int::{IntMatrix, MAX_DIM};
+use lattica_engine::ConstructionA;
 
 use crate::ConfigError;
 use crate::family::BinaryCode;
@@ -24,9 +22,8 @@ use crate::family::BinaryCode;
 /// The Construction A lattice of a binary code.
 ///
 /// Unscaled (`Λ ⊆ Z^n`), so the minimum squared norm is `min(4, d)` and the
-/// covolume is `2^(n−k)`; the classical unimodular rescalings are divisions
-/// by `√2` applied by whoever needs them, and the identity tests state them
-/// as facts about this lattice's Gram matrix.
+/// covolume is `2^(n−k)`; classical unimodular rescalings divide by `√2` where
+/// desired.
 ///
 /// # Examples
 ///
@@ -42,7 +39,6 @@ use crate::family::BinaryCode;
 /// ```
 #[derive(Debug, Clone)]
 pub struct LatticeA {
-    code: BinaryCode,
     lattice: ConstructionA<BinaryCode>,
     basis: Basis<i64>,
     gram: Gram<i64>,
@@ -53,17 +49,24 @@ impl LatticeA {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Lattice`] if the underlying lattice layers reject the
-    /// construction (unreachable for the families this crate ships, which
-    /// guarantee a nonzero length and modulus two).
+    /// [`ConfigError::ParameterTooLarge`] if `n + k` exceeds
+    /// [`lattica::int::MAX_DIM`] (required by HNF of the stacked matrix
+    /// `[G; 2·I]`), and [`ConfigError::Lattice`] if the underlying lattice
+    /// layers reject the construction.
     pub fn new(code: BinaryCode) -> Result<Self, ConfigError> {
-        let lattice = ConstructionA::new(code.clone()).map_err(ConfigError::Lattice)?;
+        let stacked_rows = code.length().saturating_add(code.dimension());
+        if stacked_rows > MAX_DIM {
+            return Err(ConfigError::ParameterTooLarge {
+                value: stacked_rows,
+                max: MAX_DIM,
+            });
+        }
         let basis = Self::compute_basis(&code)?;
         let gram = basis
             .gram()
             .map_err(|err| ConfigError::Lattice(lattica::error::LatticeError::from(err)))?;
+        let lattice = ConstructionA::new(code).map_err(ConfigError::Lattice)?;
         Ok(Self {
-            code,
             lattice,
             basis,
             gram,
@@ -73,7 +76,7 @@ impl LatticeA {
     /// The code this lattice was built from.
     #[must_use]
     pub fn code(&self) -> &BinaryCode {
-        &self.code
+        self.lattice.code()
     }
 
     /// The engine's decode view of this lattice — a `Quantizer`.
@@ -89,7 +92,14 @@ impl LatticeA {
     /// engine's seam contract requires.
     #[must_use]
     pub fn is_maximum_likelihood(&self) -> bool {
-        self.code.is_maximum_likelihood()
+        self.code().is_maximum_likelihood()
+    }
+
+    /// The exact ambient integer basis computed by `lattica` from the stacked
+    /// generator.
+    #[must_use]
+    pub fn basis(&self) -> &Basis<i64> {
+        &self.basis
     }
 
     /// The lattice's Gram matrix, computed by `lattica` from the stacked
@@ -102,51 +112,33 @@ impl LatticeA {
     /// The code rate in bits per dimension, `k / n`.
     #[must_use]
     pub fn rate(&self) -> f64 {
-        self.code.dimension() as f64 / self.code.length() as f64
+        self.code().dimension() as f64 / self.code().length() as f64
     }
 
     /// The covolume `2^(n−k)`, from the engine's exact computation.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Lattice`] on `q^n` overflow of `u128` — beyond any
-    /// dimension this crate's families reach.
+    /// [`ConfigError::Lattice`] when `2^(n−k)` overflows `u128` (`n − k ≥ 128`).
     pub fn covolume(&self) -> Result<u128, ConfigError> {
         self.lattice.covolume().map_err(ConfigError::Lattice)
     }
 
-    /// The minimum squared norm, from `lattica`'s exact census.
+    /// The minimum squared norm, from `lattica`'s exact census after LLL
+    /// reduction.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Decode`](crate::CodecError::Decode) if the census
-    /// exhausts its node budget.
+    /// [`CodecError::Enumeration`](crate::CodecError::Enumeration) if the
+    /// census exhausts its node budget or overflows.
     pub fn minimum_norm_sq(&self) -> Result<i64, crate::CodecError> {
-        let census = lattica::shortvec::census(&self.gram, lattica::shortvec::DEFAULT_NODE_BUDGET)
-            .map_err(crate::CodecError::from)?;
-        Ok(census.min_norm_sq.unwrap_or(0))
+        Ok(crate::account::lll_reduced_min_norm_sq(&self.gram)?.unwrap_or(0))
     }
 
-    /// The lattice's real generator, one basis vector per row, row-major
-    /// `n × n`.
-    ///
-    /// This is the ambient integer basis `lattica` builds for the
-    /// construction (`construction_a_basis`), returned as `f64` for the
-    /// [`VoronoiCodec`](crate::VoronoiCodec) to lay coset leaders and dither
-    /// on. The rows span the same lattice the engine's
-    /// [`quantizer`](LatticeA::quantizer) decodes, so a modem built from this
-    /// generator and that quantizer agree on coordinates.
-    #[must_use]
-    pub fn real_generator(&self) -> Vec<f64> {
-        let matrix = self.basis.as_matrix();
-        let (rows, cols) = (matrix.rows(), matrix.cols());
-        let mut out = Vec::with_capacity(rows * cols);
-        for i in 0..rows {
-            for j in 0..cols {
-                out.push(matrix.get(i, j) as f64);
-            }
-        }
-        out
+    /// Consumes this Construction A wrapper into its engine quantizer and
+    /// exact ambient basis.
+    pub(crate) fn into_parts(self) -> (ConstructionA<BinaryCode>, Basis<i64>) {
+        (self.lattice, self.basis)
     }
 
     /// The integer basis matrix for `lattica`'s construction.
@@ -161,5 +153,33 @@ impl LatticeA {
         let generator =
             IntMatrix::from_rows(k, n, &data).map_err(|err| ConfigError::Lattice(err.into()))?;
         construction_a_basis(2, &generator).map_err(ConfigError::Lattice)
+    }
+}
+
+impl lattica_engine::Quantizer for LatticeA {
+    fn dim(&self) -> usize {
+        self.lattice.dim()
+    }
+
+    fn scale(&self) -> i64 {
+        self.lattice.scale()
+    }
+
+    fn nearest(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+        scratch: &mut lattica_engine::Scratch,
+    ) -> Result<(), lattica_engine::DecodeError> {
+        self.lattice.nearest(x, out, scratch)
+    }
+
+    fn nearest_batch(
+        &self,
+        points: &[f64],
+        out: &mut [i64],
+        scratch: &mut lattica_engine::Scratch,
+    ) -> Result<(), lattica_engine::DecodeError> {
+        self.lattice.nearest_batch(points, out, scratch)
     }
 }

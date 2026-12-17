@@ -2,22 +2,14 @@
 //! format.
 //!
 //! The dither is what makes the transmitted signal uniform over the shaping
-//! Voronoi region and independent of the message — the property the shaping
-//! gain comes from. Because both peers must generate the identical stream,
-//! the generator, the seed mixing, the draw order, and the draw formula are
-//! format, frozen behind fingerprint fixtures exactly like the engine's tie
-//! rules.
+//! Voronoi region and statistically independent of the message — the property
+//! the shaping gain comes from. Because both peers must generate the identical
+//! stream, the generator, the seed mixing, the draw order, and the draw formula
+//! are format, frozen behind fingerprint fixtures.
 //!
-//! The stream produces raw unit draws in `[0, 1)`. The modem folds them
-//! into the shaping Voronoi region (see [`crate::modem`]); the fold needs
-//! the shaping lattice, which the stream deliberately does not know.
-//!
-//! Uniformity over the Voronoi region holds for *any* input spread with a
-//! density once it is folded — but only if the spread covers whole
-//! fundamental cells, which is why the modem samples the shaping
-//! parallelepiped rather than an ambient cube (an ambient cube can sit
-//! strictly inside one cell, in which case the fold is the identity and the
-//! dither is not uniform over the region at all).
+//! The stream produces raw unit draws in `[0, 1)`. The modem folds them into
+//! the shaping Voronoi region (see [`crate::modem`]); the fold needs the
+//! shaping lattice, which the stream deliberately does not know.
 
 // The 53-bit draw narrows a shifted `u64` into `f64`; exact by construction.
 #![allow(clippy::as_conversions, clippy::cast_precision_loss)]
@@ -31,10 +23,11 @@ const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// A seeded, domain-separated stream of unit draws.
 ///
-/// One stream per (seed, usage) pair; advancing is explicit and in vector
+/// One stream per `(seed, usage)` pair; advancing is explicit and in vector
 /// order, so two peers that agree on the seed and the usage tag reproduce
-/// the same bytes forever. A zero seed is rejected: it is the one state the
-/// generator cannot use.
+/// the same stream forever. Zero seeds and `(seed, usage)` pairs whose mixed
+/// initial state equals zero are rejected because zero is a fixed point of
+/// `xorshift64*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DitherStream {
     state: u64,
@@ -43,21 +36,26 @@ pub struct DitherStream {
 impl DitherStream {
     /// A stream from a nonzero seed and a usage tag.
     ///
-    /// The usage tag separates streams that must stay independent (modulation
-    /// dither now; anything else later) without sharing seed space: the two
-    /// tags are mixed into the initial state with the splitmix64 finalizer,
-    /// and the frozen recipe is part of the format.
+    /// The usage tag domain-separates streams for distinct protocol roles
+    /// (modulation dither now; anything else later) without sharing seed space:
+    /// `seed` and `usage` are combined via the frozen splitmix64 mixer (domain
+    /// separation for deterministic simulation/wire agreement, not a
+    /// cryptographic PRF).
     ///
     /// # Errors
     ///
-    /// [`ConfigError::ZeroSeed`] when `seed` is zero.
+    /// [`ConfigError::ZeroSeed`] when `seed` is zero, and
+    /// [`ConfigError::ZeroDitherState`] when the mixed initial generator state
+    /// vanishes.
     pub fn new(seed: u64, usage: u64) -> Result<Self, ConfigError> {
         if seed == 0 {
             return Err(ConfigError::ZeroSeed);
         }
-        Ok(Self {
-            state: mix(seed ^ mix(usage)),
-        })
+        let state = mix(seed ^ mix(usage));
+        if state == 0 {
+            return Err(ConfigError::ZeroDitherState);
+        }
+        Ok(Self { state })
     }
 
     /// The next unit draw, in `[0, 1)`.
@@ -68,8 +66,8 @@ impl DitherStream {
     #[must_use]
     pub fn next_unit(&mut self) -> f64 {
         let out = self.next_raw().wrapping_mul(STAR);
-        // The top 53 bits scaled by 2^-53: the same draw formula the
-        // engine's reproducible simulations use.
+        // The top 53 bits scaled by 2^-53: identical to the simulation
+        // draw convention used across the stack.
         ((out >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
     }
 
@@ -110,6 +108,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_mixed_state_is_rejected() {
+        // GOLDEN + 0x61C8_8646_80B5_83EB == 0 (mod 2^64), so `mix(usage) == 0`,
+        // `seed ^ 0 == 0x61C8_8646_80B5_83EB`, and `mix(seed) == 0`.
+        let vanishing = 0x61C8_8646_80B5_83EB_u64;
+        assert_eq!(
+            DitherStream::new(vanishing, vanishing).unwrap_err(),
+            ConfigError::ZeroDitherState
+        );
+    }
+
+    #[test]
     fn draws_are_units_and_deterministic() {
         let mut a = DitherStream::new(0xD17E, 0).unwrap();
         let mut b = DitherStream::new(0xD17E, 0).unwrap();
@@ -117,6 +126,14 @@ mod tests {
             let (x, y) = (a.next_unit(), b.next_unit());
             assert_eq!(x.to_bits(), y.to_bits());
             assert!((0.0..1.0).contains(&x), "draw out of [0, 1): {x}");
+        }
+
+        let mut c = DitherStream::new(0xD17E, 0).unwrap();
+        let mut cube = [0.0f64; 8];
+        c.fill_unit_cube(&mut cube);
+        let mut d = DitherStream::new(0xD17E, 0).unwrap();
+        for slot in cube {
+            assert_eq!(slot.to_bits(), d.next_unit().to_bits());
         }
     }
 

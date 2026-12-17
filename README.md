@@ -3,93 +3,102 @@
 > to check for regressions, things may break. Audit the code yourself, or with
 > your own agent before using.
 
+> [!WARNING]
+> `latticode` makes no constant-time guarantee. Handling of secrets in
+> cryptographic settings requires a separate audit and is not supported by
+> `latticode` natively.
+
 # latticode
 
-`latticode` is the lattice-codec layer of this FEC stack: forward error
-correction for the AWGN channel whose codebooks are cosets of a lattice. A
-linear code becomes a fine lattice through Conway–Sloane **Constructions
-A–D**, a coarse shaping lattice bounds the constellation, and the
-nested-lattice modem (Erez–Zamir) transmits the quotient — dithered
-modulation, MMSE scaling, lattice decoding, coset recovery.
+`latticode` is the Euclidean lattice-codec layer of the FEC stack: binary
+code family adapters, Construction A–D lattice and constellation lifts, exact
+self-similar Erez–Zamir nested-lattice modems (`Λ_f / M·Λ_f`), and optional
+sparse-graph low-density lattice codes (`ldlc` feature) over AWGN.
 
-It is a codec shell, not a library of mathematics:
+It is a codec shell, not a standalone mathematics library:
 
-- [lattica](https://github.com/nanithefkuc/lattica) computes every lattice
-  fact — bases, Gram matrices, exact integer linear algebra, the code-free
-  Construction A/D generators.
-- [lattice-engine](https://github.com/nanithefkuc/lattice-engine) decides
-  every lattice point — closed-form nearest-point decoders, budgeted
-  enumeration, exact `BW_16`/Leech maximum-likelihood decoding, `mod Λ`
-  shaping, and Construction A decoding through a soft-decision seam.
-- [gfm](https://github.com/nanithefkuc/gfm) over
-  [fgf](https://github.com/nanithefkuc/fgf) supply the GF(2)/GF(2^m) code
-  algebra.
+- [`lattica`](https://github.com/nanithefkuc/lattica) provides exact lattice
+  arithmetic — bases, scaled bases, Gram matrices, exact coordinate maps,
+  structural enumeration, and Construction A/B/D HNF generators.
+- [`lattica-engine`](https://github.com/nanithefkuc/lattica-engine) provides
+  lattice-point decisions — closed-form decoders, soft-cost Construction A
+  decoding, `BarnesWall16`/`Leech24` ML decoding, `mod Λ` shaping, and batched
+  quantization.
+- [`gfm`](https://github.com/nanithefkuc/gfm) provides `GF(2)` dense bit-matrix
+  storage and single-pass PLE elimination.
+- *(feature `ldlc`)* [`fgraph`](https://github.com/nanithefkuc/fgraph) provides
+  field-independent bidirectional Tanner graphs and wire-pinned `SplitMix64`
+  samplers, and [`bp-engine`](https://github.com/nanithefkuc/bp-engine)
+  provides continuous Gaussian-mixture belief propagation.
 
-This crate owns the code families (Hamming, extended Hamming,
-Reed–Muller, caller-supplied generators), the codeword↔lattice mapping —
-including the `GF(2^m) → Z_{2^m}` representation choice — the message↔coset
-wire format, the deterministic dither stream, and the multistage decoders
-for Constructions C and D.
+## What `0.1.0` provides
 
-## Correctness law
+| Surface | Contract |
+| --- | --- |
+| `family` (`BinaryCode`, `Strategy`) | Zero, repetition, full, single-parity-check, Hamming (`2 ≤ r ≤ 6`), extended Hamming, general Reed–Muller `RM(r, m)` (`1 ≤ m ≤ 10`), extended Golay `[24, 12, 8]`, and normalized caller generators implementing `lattica_engine::CodeMembership`, with honest ML (`Exhaustive`, `Wagner`) vs bounded-distance (`Plotkin`, `Syndrome`) strategies and `decode_message_into`. |
+| `construction` (`LatticeA`, `LatticeB`, `ConstellationC`, `LatticeD`) | Binary lifts for Construction A (`2·Z^n + lift(C)`), Construction B (even-weight mod-4 sum constraint with Gray/Wagner ML and 2-stage fallback), Construction C (`2^a·Z^n + Σ 2^j·C_j` with Schur-closure predicate and MSD), and Construction D (nested-chain lattice via canonical `Ple` basis and MSD), with exact bases/Gram matrices, coset bijections, and `Quantizer` impls. |
+| `modem` (`VoronoiCodec`, `ModemScratch`, `mmse_alpha`) | Self-similar Erez–Zamir modem over power-of-two scale and modulus (`M^dim ≤ u128::MAX`, `M·S ≤ 2^48`), paired constructors `from_lattice_a` / `from_lattice_b` / `from_lattice_d` (requiring ML fine lattices), Cartan-aligned `E_8`, exact allocation-free coordinate certification via `CoordinateMap<i64>`, MMSE scaling, and transactional batch decode. |
+| `ldlc` *(feature `ldlc`)* (`LdlcLattice`, `TriangularLdlc`, `LdlcModem`) | Sparse-graph LDLCs (`Λ(H) = { x ∈ R^n : H·x ∈ Z^n }`), wire-pinned Latin-square and degree-capped lower-triangular expander ensembles, $O(dn)$ unit-triangular hypercube shaping with recursive `PinnedZero` tail dither, and parametric Gaussian-mixture BP decoding (`bp-engine::continuous`). |
+| `dither` (`DitherStream`) | Deterministic seeded `xorshift64*` + splitmix64 domain-separated unit draw stream, rejecting zero seed and zero mixed state. |
+| `wire` (`binary_modulus`, `pack_bits`, `unpack_bits`) | Frozen little-endian binary residue packing/unpacking wire conventions. |
+| `account` (`Gains`, `nominal_coding_gain`, `gains_from_log2_covolume`) | Exact computation of `γ_c = d²_min / V^(2/n)` from LLL-reduced Gram matrices via `lattica::shortvec::census` (with `Gram<i128>` overflow fallback) and exact log2-covolume accounting beyond `2^128`. |
 
-The codec is validated against published mathematics, never against its own
-output: `E_8` must fall out of Construction A applied to the `[8,4,4]`
-extended Hamming code (determinant, minimum norm, and kissing number
-recomputed, not stored); `BW_16` must fall out of Construction B applied to
-`RM(1,4)`; the `E_8` release gate must reproduce the published `0.6539 dB`
-shaping gain; nominal coding gains must match Forney's tables. Maximum-
-likelihood is claimed only by decoders that provably minimize; everything
-else is labeled bounded-distance with its radius.
+Construction D' and non-binary (`q > 2`) families are deferred to future
+releases.
 
-Decision paths use IEEE-exact operations only — add, subtract, multiply,
-compare, round; no fused multiply-add — so two peers on different
-architectures agree at every boundary. The dither stream, residue
-conventions, coset ordering, and Construction D level order are wire
-formats, frozen behind fingerprint fixtures.
+## Quick start
+
+```rust
+use latticode::{DitherStream, ModemScratch, VoronoiCodec};
+
+let modem = VoronoiCodec::e8(4)?;
+let mut stream = DitherStream::new(0xD17E_0001, 0)?;
+let mut scratch = ModemScratch::new(8);
+let mut dither = [0.0f64; 8];
+let mut tx = [0.0f64; 8];
+let mut coords = [0i64; 8];
+
+modem.dither_into(&mut stream, &mut dither, &mut scratch)?;
+modem.encode_into(42, &dither, &mut tx, &mut scratch)?;
+let recovered = modem.decode_into(f64::INFINITY, &tx, &dither, &mut coords, &mut scratch)?;
+assert_eq!(recovered, 42);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Run the end-to-end `E_8` shaping and Construction A release gates:
+
+```sh
+cargo run --release --example e8_modem
+cargo run --release --example construction_a_awgn
+```
 
 ## Usage
 
-The MSRV is Rust 1.89.
+The minimum supported Rust version is **1.93**, **edition 2024**.
 
-`latticode` is distributed through git only; it is not published to
-[crates.io](https://crates.io).
+Add `latticode` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-latticode = { git = "https://github.com/nanithefkuc/latticode" }
+latticode = "0.1"
 ```
-
-Until its git pin converts, the crate also builds against a local checkout
-of `gfm` one directory up (the same interim convention `ccrlnc` uses).
 
 ### Features
 
-| Feature | Result |
-| --- | --- |
-| `internals` | unstable implementation APIs (stage counters, dispatch counters, scratch types) for benchmarking and experimentation. Nothing behind it is a compatibility promise. |
+| Feature | Default | Result |
+| --- | --- | --- |
+| `simd` | yes | Forwards SIMD acceleration to `lattica/simd`, `lattica-engine/simd`, `gfm/simd`, and optional `fgraph`/`bp-engine`. `latticode` itself owns no SIMD or `unsafe` code. |
+| `ldlc` | no | Enables sparse-graph LDLC ensembles, unit lower-triangular shaping, and continuous Gaussian-mixture BP decoding under canonical `latticode::ldlc::*` paths. |
 
-## Status
+Disable default features for portable fallback execution in lower layers:
 
-`0.1`: Constructions A end to end. The binary code families, the
-`GF(2^m) → Z_{2^m}` wire surface, Construction A over the engine's
-soft-decision seam, and the nested-lattice modem — dither, MMSE scaling,
-coset recovery, and a batch decode routed through the engine's kernel — are
-in place. The release gate reproduces the published `0.6539 dB` `E_8`
-shaping gain end to end, and the recorded shaping gains, coding gains, and
-word-error curves live in [`BENCHMARKS.md`](BENCHMARKS.md). Constructions
-B–D land next; the codec surface grows incrementally, correctness gated on
-reproducing the published constants above.
-
-## Building
-
-```sh
-cargo build
-cargo test
-cargo run --release --example e8_modem              # self-similar E_8 gate
-cargo run --release --example construction_a_awgn   # Construction A gate
+```toml
+[dependencies]
+latticode = { version = "0.1", default-features = false }
 ```
 
-## License
+## Validation & License
 
-MIT.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development and `just validate`
+checks, [`BENCHMARKS.md`](BENCHMARKS.md) for benchmark methodology, and
+[`LICENSE`](LICENSE) for the MIT license.
