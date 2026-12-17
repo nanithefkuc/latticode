@@ -107,18 +107,31 @@ jobs:
       - name: assert direct dependency set
         run: |
           set -euo pipefail
-          tree=$(cargo tree --locked --all-features --target all --depth 1 --prefix none --no-dedupe)
-          deps=$(printf '%s\n' "$tree" | awk 'NF {print $1}' | grep -vx 'latticode' | sort -u || true)
-          echo "direct dependencies: ${deps:-<none>}"
-          if [ -z "$deps" ]; then
-            echo "::error::cargo tree returned no direct dependencies"
+          tree_def=$(cargo tree --locked --depth 1 --prefix none --no-dedupe)
+          deps_def=$(printf '%s\n' "$tree_def" | awk 'NF {print $1}' | grep -vx 'latticode' | sort -u || true)
+          echo "default direct dependencies: ${deps_def:-<none>}"
+          if [ -z "$deps_def" ]; then
+            echo "::error::cargo tree returned no default direct dependencies"
             exit 1
           fi
           unexpected=0
+          for dep in $deps_def; do
+            case "$dep" in
+              lattica|lattica-engine|gfm|criterion|wchannel) ;;
+              *) echo "::error::default dependency outside the allowed set: $dep"; unexpected=1 ;;
+            esac
+          done
+          tree=$(cargo tree --locked --all-features --target all --depth 1 --prefix none --no-dedupe)
+          deps=$(printf '%s\n' "$tree" | awk 'NF {print $1}' | grep -vx 'latticode' | sort -u || true)
+          echo "all-features direct dependencies: ${deps:-<none>}"
+          if [ -z "$deps" ]; then
+            echo "::error::cargo tree returned no all-features direct dependencies"
+            exit 1
+          fi
           for dep in $deps; do
             case "$dep" in
-              lattica|lattica-engine|gfm|criterion) ;;
-              *) echo "::error::dependency outside the allowed set: $dep"; unexpected=1 ;;
+              lattica|lattica-engine|gfm|fgraph|bp-engine|criterion|wchannel) ;;
+              *) echo "::error::all-features dependency outside the allowed set: $dep"; unexpected=1 ;;
             esac
           done
           exit "$unexpected"

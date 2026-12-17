@@ -57,12 +57,38 @@ fn generator_conventions_are_frozen() {
             BinaryCode::reed_muller1(3).unwrap(),
             7_187_377_134_373_403_020,
         ),
+        (
+            "rm24",
+            BinaryCode::reed_muller(2, 4).unwrap(),
+            8_239_265_946_530_452_728,
+        ),
+        (
+            "golay24",
+            BinaryCode::extended_golay24().unwrap(),
+            4_442_347_178_783_263_260,
+        ),
+        (
+            "spc8",
+            BinaryCode::single_parity_check(8).unwrap(),
+            16_456_648_309_940_571_354,
+        ),
     ];
     for (name, code, expected) in cases {
         assert_eq!(
             fnv(&packed_generator_words(&code)),
             expected,
             "{name} generator"
+        );
+    }
+
+    // `reed_muller(1, m)` must match `reed_muller1(m)` bit-for-bit across all m.
+    for m in 1..=10u32 {
+        let legacy = BinaryCode::reed_muller1(m).unwrap();
+        let general = BinaryCode::reed_muller(1, m).unwrap();
+        assert_eq!(
+            packed_generator_words(&legacy),
+            packed_generator_words(&general),
+            "RM(1, {m}) mismatch"
         );
     }
 }
@@ -84,6 +110,21 @@ fn message_to_codeword_conventions_are_frozen() {
             "rm3",
             BinaryCode::reed_muller1(3).unwrap(),
             3_700_289_397_769_998_373,
+        ),
+        (
+            "rm24",
+            BinaryCode::reed_muller(2, 4).unwrap(),
+            13_500_702_423_065_350_693,
+        ),
+        (
+            "golay24",
+            BinaryCode::extended_golay24().unwrap(),
+            18_141_533_478_971_092_837,
+        ),
+        (
+            "spc8",
+            BinaryCode::single_parity_check(8).unwrap(),
+            11_081_354_991_130_689_317,
         ),
     ];
     for (name, code, expected) in cases {

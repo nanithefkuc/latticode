@@ -41,8 +41,10 @@ validate CHECK="all":
             cargo fmt --all --check
             cargo clippy --all-targets --all-features -- -D warnings
             cargo clippy --all-targets --no-default-features -- -D warnings
+            cargo clippy --all-targets --no-default-features --features ldlc -- -D warnings
             ;;
         doc)
+            RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
             RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
             ;;
         deps)
@@ -50,6 +52,7 @@ validate CHECK="all":
             ;;
         features)
             cargo test --no-default-features
+            cargo test --no-default-features --features ldlc
             cargo test --all-features
             ;;
         miri)
@@ -69,7 +72,9 @@ validate CHECK="all":
             ;;
         cross)
             cargo build --target aarch64-unknown-linux-gnu --no-default-features
+            cargo build --target aarch64-unknown-linux-gnu --no-default-features --features ldlc
             cargo build --target wasm32-wasip1 --no-default-features
+            cargo build --target wasm32-wasip1 --no-default-features --features ldlc
             ;;
         gate)
             cargo run --release --example e8_modem

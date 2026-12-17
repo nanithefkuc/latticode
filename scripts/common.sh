@@ -6,8 +6,9 @@ MSRV="1.93"
 COV_MIN="95"
 COV_IGNORE=""
 
-# Runtime dependency allowlist (`U5`).
-ALLOWED_RUNTIME="lattica lattica-engine gfm"
+# Runtime dependency allowlists (`U5`).
+ALLOWED_RUNTIME_DEFAULT="lattica lattica-engine gfm"
+ALLOWED_RUNTIME_ALL="lattica lattica-engine gfm fgraph bp-engine"
 
 # Resolve pinned benchmark core: prefer ETALE_CORE, fall back to legacy FEC_GOLDEN_CORE.
 resolve_bench_core() {

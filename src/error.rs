@@ -10,6 +10,10 @@
 
 use core::fmt;
 
+#[cfg(feature = "ldlc")]
+use bp_engine::DecodeError as BpDecodeError;
+#[cfg(feature = "ldlc")]
+use fgraph::GraphError;
 use lattica::error::{EnumerationError, LatticeError};
 use lattica_engine::DecodeError;
 
@@ -95,6 +99,42 @@ pub enum ConfigError {
     Capacity(gfm::CapacityError),
     /// The lattice layers rejected a construction.
     Lattice(LatticeError),
+    /// Construction B requires every codeword to have even Hamming weight.
+    RequiresEvenWeight,
+    /// Construction D requires each code to be contained in the next level.
+    NotNested {
+        /// The lowest level index `j` where `C_j ⊈ C_{j+1}`.
+        level: usize,
+    },
+    /// An LDLC row degree or weight-profile length fell outside the supported bounds.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    InvalidDegree {
+        /// The supplied or requested degree.
+        degree: usize,
+        /// The maximum (or expected) degree.
+        max: usize,
+    },
+    /// An LDLC edge weight was non-finite, non-positive, or violated a unit-diagonal requirement.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    InvalidWeight,
+    /// A parity-check matrix supplied as lower-triangular had an upper-triangular entry (`col > row`).
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    NotLowerTriangular,
+    /// A parity-check matrix had a numerically singular diagonal pivot during determinant evaluation.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    SingularParityCheck,
+    /// The underlying sparse-graph layer rejected an LDLC topology or CSR slice.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    Graph(GraphError),
+    /// The continuous belief-propagation engine rejected a decoder or mixture configuration.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    BeliefPropagationConfig(BpDecodeError),
 }
 
 impl fmt::Display for ConfigError {
@@ -143,6 +183,30 @@ impl fmt::Display for ConfigError {
             Self::ZeroDitherState => write!(f, "mixed dither state must be nonzero"),
             Self::Capacity(err) => write!(f, "bit-matrix capacity rejected: {err}"),
             Self::Lattice(err) => write!(f, "lattice construction rejected: {err}"),
+            Self::RequiresEvenWeight => {
+                write!(f, "construction B requires an even-weight binary code")
+            }
+            Self::NotNested { level } => {
+                write!(f, "construction D chain is not nested at level {level}")
+            }
+            #[cfg(feature = "ldlc")]
+            Self::InvalidDegree { degree, max } => {
+                write!(f, "LDLC degree {degree} outside valid range (max {max})")
+            }
+            #[cfg(feature = "ldlc")]
+            Self::InvalidWeight => write!(f, "invalid LDLC edge or diagonal weight"),
+            #[cfg(feature = "ldlc")]
+            Self::NotLowerTriangular => {
+                write!(f, "LDLC matrix is not lower-triangular (entry col > row)")
+            }
+            #[cfg(feature = "ldlc")]
+            Self::SingularParityCheck => write!(f, "LDLC parity-check matrix is singular"),
+            #[cfg(feature = "ldlc")]
+            Self::Graph(err) => write!(f, "sparse graph construction rejected: {err}"),
+            #[cfg(feature = "ldlc")]
+            Self::BeliefPropagationConfig(err) => {
+                write!(f, "belief-propagation configuration rejected: {err}")
+            }
         }
     }
 }
@@ -152,8 +216,19 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Capacity(err) => Some(err),
             Self::Lattice(err) => Some(err),
+            #[cfg(feature = "ldlc")]
+            Self::Graph(err) => Some(err),
+            #[cfg(feature = "ldlc")]
+            Self::BeliefPropagationConfig(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+#[cfg(feature = "ldlc")]
+impl From<GraphError> for ConfigError {
+    fn from(err: GraphError) -> Self {
+        Self::Graph(err)
     }
 }
 
@@ -230,6 +305,19 @@ pub enum CodecError {
     },
     /// A construction-time failure surfaced through a runtime path.
     Config(ConfigError),
+    /// A residue vector failed the code's parity checks.
+    NotACodeword,
+    /// An AWGN noise variance was non-finite or not strictly positive (`<= 0`).
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    InvalidVariance {
+        /// The rejected noise variance.
+        sigma_sq: f64,
+    },
+    /// The continuous belief-propagation engine failed while decoding an LDLC frame.
+    #[cfg(feature = "ldlc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+    BeliefPropagation(BpDecodeError),
 }
 
 impl fmt::Display for CodecError {
@@ -261,6 +349,16 @@ impl fmt::Display for CodecError {
                 write!(f, "message bit {bit} at or above the dimension {dimension}")
             }
             Self::Config(err) => write!(f, "invalid configuration: {err}"),
+            Self::NotACodeword => write!(f, "residue vector is not a codeword"),
+            #[cfg(feature = "ldlc")]
+            Self::InvalidVariance { sigma_sq } => {
+                write!(
+                    f,
+                    "invalid noise variance {sigma_sq}: must be finite and > 0"
+                )
+            }
+            #[cfg(feature = "ldlc")]
+            Self::BeliefPropagation(err) => write!(f, "belief-propagation decode failed: {err}"),
         }
     }
 }
@@ -272,8 +370,17 @@ impl std::error::Error for CodecError {
             Self::Enumeration(err) => Some(err),
             Self::Lattice(err) => Some(err),
             Self::Config(err) => Some(err),
+            #[cfg(feature = "ldlc")]
+            Self::BeliefPropagation(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+#[cfg(feature = "ldlc")]
+impl From<BpDecodeError> for CodecError {
+    fn from(err: BpDecodeError) -> Self {
+        Self::BeliefPropagation(err)
     }
 }
 
@@ -384,6 +491,14 @@ mod tests {
                 ConfigError::ZeroDitherState,
                 "mixed dither state must be nonzero",
             ),
+            (
+                ConfigError::RequiresEvenWeight,
+                "construction B requires an even-weight binary code",
+            ),
+            (
+                ConfigError::NotNested { level: 1 },
+                "construction D chain is not nested at level 1",
+            ),
         ];
 
         for (err, expected) in cases {
@@ -465,11 +580,42 @@ mod tests {
                 },
                 "message bit 7 at or above the dimension 4",
             ),
+            (CodecError::NotACodeword, "residue vector is not a codeword"),
         ];
 
         for (err, expected) in leaf_cases {
             assert_eq!(err.to_string(), expected);
             assert!(err.source().is_none());
         }
+    }
+
+    #[cfg(feature = "ldlc")]
+    #[test]
+    fn ldlc_errors_preserve_sources_and_format_details() {
+        let g_err = ConfigError::from(GraphError::EmptySupport);
+        assert!(g_err.to_string().contains("sparse graph"));
+        assert!(g_err.source().is_some());
+
+        let bp_cfg = ConfigError::BeliefPropagationConfig(BpDecodeError::InvalidMixtureConfig);
+        assert!(bp_cfg.to_string().contains("belief-propagation"));
+        assert!(bp_cfg.source().is_some());
+
+        for err in [
+            ConfigError::InvalidDegree { degree: 9, max: 7 },
+            ConfigError::InvalidWeight,
+            ConfigError::NotLowerTriangular,
+            ConfigError::SingularParityCheck,
+        ] {
+            assert_ne!(err.to_string(), "");
+            assert!(err.source().is_none());
+        }
+
+        let var_err = CodecError::InvalidVariance { sigma_sq: 0.0 };
+        assert!(var_err.to_string().contains('0'));
+        assert!(var_err.source().is_none());
+
+        let bp_rt = CodecError::from(BpDecodeError::InvalidNoiseVariance);
+        assert!(bp_rt.to_string().contains("belief-propagation"));
+        assert!(bp_rt.source().is_some());
     }
 }

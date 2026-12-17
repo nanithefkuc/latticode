@@ -39,7 +39,7 @@ use lattica_engine::{
     ConstructionA, Dn, DnPlus, Quantizer, Scaled, Scratch, Zn, e8, mod_lattice, nearest_batch,
 };
 
-use crate::construction::LatticeA;
+use crate::construction::{LatticeA, LatticeB, LatticeD};
 use crate::dither::DitherStream;
 use crate::family::BinaryCode;
 use crate::{CodecError, ConfigError};
@@ -231,6 +231,49 @@ impl VoronoiCodec<ConstructionA<BinaryCode>> {
         let (quantizer, basis) = lattice.into_parts();
         let basis = ScaledBasis::new(basis, 1)?;
         Self::from_scaled_basis(quantizer, basis, modulus)
+    }
+}
+
+impl VoronoiCodec<LatticeB> {
+    /// Paired self-similar modem over a maximum-likelihood Construction B
+    /// lattice [`LatticeB`], shaped by `M · Λ_B`.
+    ///
+    /// Rejects two-stage bounded-distance configurations because Voronoi
+    /// shaping requires exact nearest-point decoding.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::RequiresMaximumLikelihood`] if `lattice` uses two-stage
+    /// bounded-distance decoding, or any configuration error enforced by
+    /// [`VoronoiCodec::from_scaled_basis`].
+    pub fn from_lattice_b(lattice: LatticeB, modulus: i64) -> Result<Self, ConfigError> {
+        if !lattice.is_maximum_likelihood() {
+            return Err(ConfigError::RequiresMaximumLikelihood);
+        }
+        let basis = ScaledBasis::new(lattice.basis().clone(), 1)?;
+        Self::from_scaled_basis(lattice, basis, modulus)
+    }
+}
+
+impl VoronoiCodec<LatticeD> {
+    /// Paired self-similar modem over a maximum-likelihood Construction D
+    /// lattice [`LatticeD`] (single-level ML code or trivial `2^a·Z^n`), shaped
+    /// by `M · Λ_D`.
+    ///
+    /// Rejects multi-level bounded-distance MSD configurations because Voronoi
+    /// shaping requires exact nearest-point decoding.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::RequiresMaximumLikelihood`] if `lattice` is not
+    /// maximum-likelihood, or any configuration error enforced by
+    /// [`VoronoiCodec::from_scaled_basis`].
+    pub fn from_lattice_d(lattice: LatticeD, modulus: i64) -> Result<Self, ConfigError> {
+        if !lattice.is_maximum_likelihood() {
+            return Err(ConfigError::RequiresMaximumLikelihood);
+        }
+        let basis = ScaledBasis::new(lattice.basis().clone(), 1)?;
+        Self::from_scaled_basis(lattice, basis, modulus)
     }
 }
 

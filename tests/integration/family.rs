@@ -7,7 +7,7 @@
 
 use gfm::bits::{BitMatrix, Ple, PleScratch};
 use lattica_engine::{CodeMembership, DecodeError};
-use latticode::{BinaryCode, CodecError, ConfigError, Strategy};
+use latticode::{BinaryCode, CodecError, ConfigError, Gains, Strategy, nominal_coding_gain};
 
 use crate::oracles::{CostRng, argmin, codewords, pack_u64_rows_to_bytes, packed_generator_words};
 
@@ -291,23 +291,16 @@ fn named_families_reproduce_the_published_parameters() {
             "extended({r}) dim"
         );
 
-        if r <= 4 {
-            assert_eq!(
-                code.minimum_distance().unwrap(),
-                Some(3),
-                "hamming({r}) distance"
-            );
-            assert_eq!(
-                ext.minimum_distance().unwrap(),
-                Some(4),
-                "extended({r}) distance"
-            );
-        } else {
-            assert!(matches!(
-                code.minimum_distance(),
-                Err(ConfigError::CodebookTooLarge { .. })
-            ));
-        }
+        assert_eq!(
+            code.minimum_distance().unwrap(),
+            Some(3),
+            "hamming({r}) distance"
+        );
+        assert_eq!(
+            ext.minimum_distance().unwrap(),
+            Some(4),
+            "extended({r}) distance"
+        );
     }
     for m in 1..=5u32 {
         let code = BinaryCode::reed_muller1(m).unwrap();
@@ -618,4 +611,348 @@ fn the_hard_decision_tie_goes_to_zero() {
     let mut out = vec![0_u32; 7];
     code.decode_costs(&[0.5; 14], &mut out).unwrap();
     assert_eq!(out, vec![0; 7]);
+}
+
+#[test]
+fn boundary_families_and_limits_behave_honestly() {
+    let z = BinaryCode::zero(5).unwrap();
+    assert_eq!(z.length(), 5);
+    assert_eq!(z.dimension(), 0);
+    assert_eq!(z.minimum_distance().unwrap(), None);
+    assert!(z.is_even_weight());
+    assert!(z.is_doubly_even());
+    assert!(z.is_maximum_likelihood());
+
+    let rep = BinaryCode::repetition(6).unwrap();
+    assert_eq!(rep.dimension(), 1);
+    assert_eq!(rep.minimum_distance().unwrap(), Some(6));
+    assert!(rep.is_even_weight());
+    assert!(!rep.is_doubly_even());
+    assert!(!BinaryCode::repetition(3).unwrap().is_even_weight());
+
+    let f = BinaryCode::full(6).unwrap();
+    assert_eq!(f.strategy(), Strategy::Wagner);
+    assert!(f.is_maximum_likelihood());
+    assert_eq!(f.minimum_distance().unwrap(), Some(1));
+    assert!(!f.is_even_weight());
+
+    let spc1 = BinaryCode::single_parity_check(1).unwrap();
+    assert_eq!(spc1.dimension(), 0);
+    assert_eq!(spc1.minimum_distance().unwrap(), None);
+
+    let spc8 = BinaryCode::single_parity_check(8).unwrap();
+    assert_eq!(spc8.dimension(), 7);
+    assert_eq!(spc8.strategy(), Strategy::Wagner);
+    assert!(spc8.is_maximum_likelihood());
+    assert!(spc8.is_even_weight());
+    assert!(!spc8.is_doubly_even());
+    assert_eq!(spc8.minimum_distance().unwrap(), Some(2));
+
+    assert_eq!(BinaryCode::zero(0).unwrap_err(), ConfigError::Degenerate);
+    assert_eq!(
+        BinaryCode::zero(1025).unwrap_err(),
+        ConfigError::ParameterTooLarge {
+            value: 1025,
+            max: 1024
+        }
+    );
+    assert_eq!(
+        BinaryCode::full(64).unwrap_err(),
+        ConfigError::ParameterTooLarge { value: 64, max: 63 }
+    );
+    assert_eq!(
+        BinaryCode::single_parity_check(65).unwrap_err(),
+        ConfigError::ParameterTooLarge { value: 65, max: 64 }
+    );
+}
+
+#[test]
+fn extended_golay24_has_exact_weight_distribution_and_self_duality() {
+    let golay = BinaryCode::extended_golay24().unwrap();
+    assert_eq!(golay.length(), 24);
+    assert_eq!(golay.dimension(), 12);
+    assert_eq!(golay.minimum_distance().unwrap(), Some(8));
+    assert!(golay.is_even_weight());
+    assert!(golay.is_doubly_even());
+    assert!(golay.is_maximum_likelihood());
+
+    let mut counts = [0usize; 25];
+    let mut cw = [0u32; 24];
+    for msg in 0..(1u128 << 12) {
+        golay.encode_u128(msg, &mut cw).unwrap();
+        let w: usize = cw.iter().map(|&b| b as usize).sum();
+        counts[w] += 1;
+        // Self-dual: every codeword lies in the dual code (is orthogonal to G).
+        assert!(golay.contains(&cw));
+        // Parity rows also lie in C since C == C^perp.
+    }
+    assert_eq!(counts[0], 1);
+    assert_eq!(counts[8], 759);
+    assert_eq!(counts[12], 2576);
+    assert_eq!(counts[16], 759);
+    assert_eq!(counts[24], 1);
+    assert_eq!(counts.iter().sum::<usize>(), 4096);
+
+    for row in 0..golay.parity().rows() {
+        let p_bits: Vec<u32> = (0..24)
+            .map(|c| u32::from(golay.parity().get(row, c)))
+            .collect();
+        assert!(golay.contains(&p_bits));
+    }
+}
+
+#[test]
+fn wagner_matches_exhaustive_ml_across_costs_and_ties() {
+    let mut rng = CostRng::new(0xFA64_E401);
+    let mut cases = Vec::new();
+    for n in 1..=8 {
+        cases.push(BinaryCode::full(n).unwrap());
+    }
+    for n in 2..=10 {
+        cases.push(BinaryCode::single_parity_check(n).unwrap());
+    }
+    cases.push(BinaryCode::reed_muller(2, 3).unwrap());
+    cases.push(BinaryCode::reed_muller(3, 4).unwrap());
+
+    for wagner_code in cases {
+        assert_eq!(wagner_code.strategy(), Strategy::Wagner);
+        let exh = wagner_code.clone().with_strategy_exhaustive().unwrap();
+        let n = wagner_code.length();
+        let mut costs = vec![0.0_f64; 2 * n];
+        let mut out_w = vec![0_u32; n];
+        let mut out_e = vec![0_u32; n];
+
+        for _ in 0..32 {
+            rng.fill(&mut costs);
+            wagner_code.decode_costs(&costs, &mut out_w).unwrap();
+            exh.decode_costs(&costs, &mut out_e).unwrap();
+            assert!(wagner_code.contains(&out_w));
+            let cost_w: f64 = (0..n).map(|t| costs[2 * t + out_w[t] as usize]).sum();
+            let cost_e: f64 = (0..n).map(|t| costs[2 * t + out_e[t] as usize]).sum();
+            assert!((cost_w - cost_e).abs() < 1e-12);
+        }
+
+        // All-equal tie goes to zero codeword; lowest-index flip tie on odd parity.
+        wagner_code
+            .decode_costs(&vec![1.0; 2 * n], &mut out_w)
+            .unwrap();
+        assert_eq!(out_w, vec![0; n]);
+    }
+
+    // Overflow and NaN guard before mutating `out`.
+    let spc = BinaryCode::single_parity_check(4).unwrap();
+    let mut out = [7u32; 4];
+    let mut bad = [0.0_f64; 8];
+    bad[2] = -f64::MAX;
+    bad[3] = f64::MAX;
+    assert_eq!(
+        spc.decode_costs(&bad, &mut out).unwrap_err(),
+        DecodeError::CoordinateOutOfRange { index: 2 }
+    );
+    assert_eq!(out, [7; 4]);
+}
+
+#[test]
+fn reed_muller_nesting_strategies_and_plotkin_packing_radius() {
+    assert_eq!(
+        BinaryCode::reed_muller(4, 3).unwrap_err(),
+        ConfigError::UnsupportedOrder { order: 4, max: 3 }
+    );
+    assert_eq!(
+        BinaryCode::reed_muller(0, 0).unwrap_err(),
+        ConfigError::UnsupportedOrder { order: 0, max: 10 }
+    );
+    // RM(6, 6) has k = 64 > 63.
+    assert_eq!(
+        BinaryCode::reed_muller(6, 6).unwrap_err(),
+        ConfigError::ParameterTooLarge { value: 64, max: 63 }
+    );
+
+    // RM(3, 5) has k = 26 -> Plotkin default; RM(4, 5) -> Wagner default.
+    let rm25 = BinaryCode::reed_muller(2, 5).unwrap();
+    assert_eq!(rm25.dimension(), 16);
+    assert_eq!(rm25.strategy(), Strategy::Exhaustive);
+    let rm35 = BinaryCode::reed_muller(3, 5).unwrap();
+    assert_eq!(rm35.dimension(), 26);
+    assert_eq!(rm35.strategy(), Strategy::Plotkin);
+    assert!(!rm35.is_maximum_likelihood());
+    let rm45 = BinaryCode::reed_muller(4, 5).unwrap();
+    assert_eq!(rm45.dimension(), 31);
+    assert_eq!(rm45.strategy(), Strategy::Wagner);
+    assert!(rm45.is_maximum_likelihood());
+
+    // Natural nesting: RM(r0, m) generator is the exact prefix of RM(r1, m).
+    for row in 0..rm25.dimension() {
+        assert_eq!(rm25.generator().row(row), rm35.generator().row(row));
+    }
+    for row in 0..rm35.dimension() {
+        assert_eq!(rm35.generator().row(row), rm45.generator().row(row));
+    }
+
+    // Plotkin recovers every codeword inside the full Euclidean packing radius sqrt(d)/2.
+    let mut rng = CostRng::new(0x9107_4140);
+    for (r, m) in [(2u32, 4u32), (2, 5), (3, 5), (0, 3), (1, 3), (3, 3)] {
+        let code = BinaryCode::reed_muller(r, m)
+            .unwrap()
+            .with_strategy_plotkin()
+            .unwrap();
+        let n = code.length();
+        let k = code.dimension();
+        let d = f64::from(u32::try_from(code.minimum_distance().unwrap().unwrap()).unwrap());
+        let radius = 0.5 * d.sqrt();
+        let mut cw = vec![0u32; n];
+        let mut out = vec![0u32; n];
+        let mut costs = vec![0.0_f64; 2 * n];
+        for round in 0..32u64 {
+            let msg = if k == 63 {
+                rng.next_u64() >> 1
+            } else {
+                rng.next_u64() & ((1u64 << k) - 1)
+            };
+            code.encode_u128(u128::from(msg), &mut cw).unwrap();
+            // Deterministic perturbation with L2 norm <= 0.85 * radius.
+            let mut raw_noise = vec![0.0_f64; n];
+            let mut sq = 0.0_f64;
+            for slot in &mut raw_noise {
+                let v =
+                    (f64::from(u32::try_from(rng.next_u64() % 2001).unwrap()) - 1000.0) / 1000.0;
+                *slot = v;
+                sq += v * v;
+            }
+            let scale = (0.85 * radius) / sq.sqrt().max(1.0);
+            for t in 0..n {
+                let y = f64::from(cw[t]) + raw_noise[t] * scale;
+                // Mod-2 costs (squared distance to nearest even/odd integer).
+                let d0 = y - (2.0 * (y * 0.5).round());
+                let d1 = y - (1.0 + 2.0 * ((y - 1.0) * 0.5).round());
+                costs[2 * t] = d0 * d0;
+                costs[2 * t + 1] = d1 * d1;
+            }
+            code.decode_costs(&costs, &mut out).unwrap();
+            assert_eq!(
+                out, cw,
+                "Plotkin failed in radius at ({r},{m}) round {round}"
+            );
+        }
+    }
+
+    // Plotkin overflow guard without mutating `out`.
+    let mut bad = vec![0.0_f64; 64];
+    bad[0] = f64::MAX / 2.0;
+    bad[2] = f64::MAX / 2.0;
+    bad[4] = f64::MAX / 2.0;
+    let mut out32 = [9u32; 32];
+    assert_eq!(
+        rm35.decode_costs(&bad, &mut out32).unwrap_err(),
+        DecodeError::CoordinateOutOfRange { index: 4 }
+    );
+    assert_eq!(out32, [9; 32]);
+}
+
+#[test]
+fn decode_message_round_trips_and_validates_errors_in_order() {
+    // Includes k = 0, non-RREF generators, Hamming, RM, SPC, Golay.
+    let mut rng = CostRng::new(0xDECA_FBAD);
+    let rand_gen = random_generator(&mut rng, 5, 6);
+    // Construct a non-RREF generator by XORing rows.
+    let mut non_rref = BitMatrix::zeros(5, 11).unwrap();
+    for r in 0..5 {
+        for c in 0..11 {
+            let bit = rand_gen.get(r, c) ^ if r > 0 { rand_gen.get(0, c) } else { false };
+            non_rref.set(r, c, bit);
+        }
+    }
+
+    let codes = [
+        BinaryCode::zero(5).unwrap(),
+        BinaryCode::repetition(7).unwrap(),
+        BinaryCode::hamming(3).unwrap(),
+        BinaryCode::extended_hamming(3).unwrap(),
+        BinaryCode::reed_muller(2, 4).unwrap(),
+        BinaryCode::single_parity_check(9).unwrap(),
+        BinaryCode::extended_golay24().unwrap(),
+        BinaryCode::from_generator(non_rref).unwrap(),
+    ];
+
+    for code in codes {
+        let (k, n) = (code.dimension(), code.length());
+        let words = k.div_ceil(64);
+        let mut cw = vec![0u32; n];
+        let mut decoded = vec![u64::MAX; words];
+        let rounds = if k == 0 { 1 } else { 16 };
+        for r in 0..rounds {
+            let msg_word = if k == 0 {
+                0
+            } else if k <= 4 && r < (1 << k) {
+                u64::try_from(r).unwrap()
+            } else {
+                rng.next_u64() & ((1u64 << k) - 1)
+            };
+            let msg_slice = if words == 0 { &[][..] } else { &[msg_word][..] };
+            code.encode_into(msg_slice, &mut cw).unwrap();
+            decoded.fill(u64::MAX);
+            code.decode_message_into(&cw, &mut decoded).unwrap();
+            assert_eq!(decoded, msg_slice, "k={k}, n={n}");
+        }
+
+        // Error precedence: codeword.len -> out.len -> residue > 1 -> NotACodeword.
+        let mut dirty = vec![0xDEAD_BEEF_u64; words];
+        let short_cw = vec![0u32; n - 1];
+        assert_eq!(
+            code.decode_message_into(&short_cw, &mut dirty).unwrap_err(),
+            CodecError::LengthMismatch {
+                expected: n,
+                got: n - 1
+            }
+        );
+        let bad_out_len = words + 1;
+        let mut wrong_out = vec![0xBEEF_u64; bad_out_len];
+        assert_eq!(
+            code.decode_message_into(&vec![0; n], &mut wrong_out)
+                .unwrap_err(),
+            CodecError::LengthMismatch {
+                expected: words,
+                got: bad_out_len
+            }
+        );
+        let mut bad_res = vec![0u32; n];
+        bad_res[0] = 2;
+        assert_eq!(
+            code.decode_message_into(&bad_res, &mut dirty).unwrap_err(),
+            CodecError::ResidueOutOfRange {
+                found: 2,
+                modulus: 2
+            }
+        );
+        assert!(dirty.iter().all(|&w| w == 0xDEAD_BEEF));
+
+        let mut non_cw = vec![0u32; n];
+        non_cw[0] = 1;
+        if !code.contains(&non_cw) {
+            assert_eq!(
+                code.decode_message_into(&non_cw, &mut dirty).unwrap_err(),
+                CodecError::NotACodeword
+            );
+            assert!(dirty.iter().all(|&w| w == 0xDEAD_BEEF));
+        }
+    }
+}
+
+#[test]
+fn gains_from_log2_covolume_works_beyond_u128_and_lll_handles_high_dim() {
+    let g: Gains = latticode::account::gains_from_log2_covolume(32, 16, 32).unwrap();
+    assert!((g.nominal_coding_gain - 4.0).abs() < 1e-12);
+    assert!((g.nominal_coding_gain_db - 10.0 * 4.0_f64.log10()).abs() < 1e-12);
+
+    // Beyond f64 finite covolume (> 2^1024): nominal coding gain stays finite!
+    let huge = latticode::account::gains_from_log2_covolume(2048, 64, 2048).unwrap();
+    assert!(huge.covolume.is_infinite());
+    assert!((huge.nominal_coding_gain - 16.0).abs() < 1e-9);
+    assert_eq!(latticode::account::gains_from_log2_covolume(0, 4, 2), None);
+    assert_eq!(latticode::account::gains_from_log2_covolume(8, 0, 2), None);
+
+    // Unimodularly skewed D_4 Gram: LLL + i128 path recovers exact gain.
+    let d4 = lattica::named::d_n::<i64>(4).unwrap();
+    let g_d4 = nominal_coding_gain(&d4).unwrap().unwrap();
+    assert!((g_d4.nominal_coding_gain - 2.0_f64.sqrt()).abs() < 1e-9);
 }

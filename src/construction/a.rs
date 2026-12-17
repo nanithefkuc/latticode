@@ -124,15 +124,15 @@ impl LatticeA {
         self.lattice.covolume().map_err(ConfigError::Lattice)
     }
 
-    /// The minimum squared norm, from `lattica`'s exact census.
+    /// The minimum squared norm, from `lattica`'s exact census after LLL
+    /// reduction.
     ///
     /// # Errors
     ///
     /// [`CodecError::Enumeration`](crate::CodecError::Enumeration) if the
     /// census exhausts its node budget or overflows.
     pub fn minimum_norm_sq(&self) -> Result<i64, crate::CodecError> {
-        let census = lattica::shortvec::census(&self.gram, lattica::shortvec::DEFAULT_NODE_BUDGET)?;
-        Ok(census.min_norm_sq.unwrap_or(0))
+        Ok(crate::account::lll_reduced_min_norm_sq(&self.gram)?.unwrap_or(0))
     }
 
     /// Consumes this Construction A wrapper into its engine quantizer and
@@ -153,5 +153,33 @@ impl LatticeA {
         let generator =
             IntMatrix::from_rows(k, n, &data).map_err(|err| ConfigError::Lattice(err.into()))?;
         construction_a_basis(2, &generator).map_err(ConfigError::Lattice)
+    }
+}
+
+impl lattica_engine::Quantizer for LatticeA {
+    fn dim(&self) -> usize {
+        self.lattice.dim()
+    }
+
+    fn scale(&self) -> i64 {
+        self.lattice.scale()
+    }
+
+    fn nearest(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+        scratch: &mut lattica_engine::Scratch,
+    ) -> Result<(), lattica_engine::DecodeError> {
+        self.lattice.nearest(x, out, scratch)
+    }
+
+    fn nearest_batch(
+        &self,
+        points: &[f64],
+        out: &mut [i64],
+        scratch: &mut lattica_engine::Scratch,
+    ) -> Result<(), lattica_engine::DecodeError> {
+        self.lattice.nearest_batch(points, out, scratch)
     }
 }

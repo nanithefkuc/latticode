@@ -36,28 +36,36 @@ case "${cmd}" in
         exit "${status}"
         ;;
     deps)
-        allowed=$(printf '%s\n' ${ALLOWED_RUNTIME} "${CRATE}" | sort -u)
-        tree=$(cargo tree -e normal --all-features --depth 1 --prefix none) || {
-            echo "cargo tree could not resolve --all-features" >&2
-            exit 1
+        check_allowlist() {
+            local label="$1"
+            local allow_list="$2"
+            shift 2
+            local allowed tree found extra
+            allowed=$(printf '%s\n' ${allow_list} "${CRATE}" | sort -u)
+            tree=$(cargo tree -e normal "$@" --depth 1 --prefix none) || {
+                echo "cargo tree could not resolve ${label}" >&2
+                exit 1
+            }
+            found=$(echo "${tree}" | awk 'NF {print $1}' | sed 's/^[^a-zA-Z0-9_-]*//' | sort -u)
+            if [[ -z "${found}" ]] || ! echo "${found}" | grep -qxF "${CRATE}"; then
+                echo "cargo tree returned unexpected direct dependency list (${label})" >&2
+                exit 1
+            fi
+            extra=$(comm -23 <(echo "${found}") <(echo "${allowed}"))
+            if [[ -n "${extra}" ]]; then
+                echo "unapproved runtime dependencies (${label}, U5):" >&2
+                echo "${extra}" >&2
+                exit 1
+            fi
         }
-        found=$(echo "${tree}" | awk 'NF {print $1}' | sed 's/^[^a-zA-Z0-9_-]*//' | sort -u)
-        if [[ -z "${found}" ]] || ! echo "${found}" | grep -qxF "${CRATE}"; then
-            echo "cargo tree returned unexpected direct dependency list" >&2
-            exit 1
-        fi
-        extra=$(comm -23 <(echo "${found}") <(echo "${allowed}"))
-        if [[ -n "${extra}" ]]; then
-            echo "unapproved runtime dependencies (U5):" >&2
-            echo "${extra}" >&2
-            exit 1
-        fi
+        check_allowlist "default features" "${ALLOWED_RUNTIME_DEFAULT}"
+        check_allowlist "--all-features" "${ALLOWED_RUNTIME_ALL}" --all-features
         dups=$(cargo tree -e normal --all-features --duplicates) || {
             echo "cargo tree --duplicates could not resolve --all-features" >&2
             exit 1
         }
         dup_crates=$(echo "${dups}" | awk '/^[a-zA-Z0-9_]/ {print $1}' | sort -u)
-        bad_dups=$(echo "${dup_crates}" | grep -E '^(lattica|lattica-engine|gfm|fgf|simdispatch|archmage)$' || true)
+        bad_dups=$(echo "${dup_crates}" | grep -E '^(lattica|lattica-engine|gfm|fgraph|bp-engine|softmetric|fgf|simdispatch|archmage)$' || true)
         if [[ -n "${bad_dups}" ]]; then
             echo "duplicate runtime dependency versions detected:" >&2
             echo "${dups}" >&2
@@ -86,7 +94,7 @@ case "${cmd}" in
         tar -xf "${archives[0]}" -C "${scratch}/package"
         (
             cd "${scratch}/package"/*
-            cargo +"${MSRV}" check --all-features --all-targets
+            cargo +"${MSRV}" check --all-features --lib --examples
         )
         ;;
     publish)

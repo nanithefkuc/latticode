@@ -1,18 +1,18 @@
-//! The two `decode_costs` strategies, and nothing else.
+//! The `decode_costs` strategies, and nothing else.
 //!
-//! Both write a *codeword* — residues the code contains — never a raw hard
-//! decision; the lattice layer lifts whatever arrives, so a non-codeword
-//! residue vector would silently leave the lattice.
+//! Every strategy writes a *codeword* — residues the code contains — never a
+//! raw hard decision; the lattice layer lifts whatever arrives, so a
+//! non-codeword residue vector would silently leave the lattice.
 //!
-//! The exhaustive strategy provably minimizes `Σ_i costs[i·q + c_i]` and is
-//! the only one entitled to the maximum-likelihood label. The syndrome
-//! strategy is bounded-distance with a complete coset-leader table — correct
-//! within `(d − 1) / 2`, deterministic beyond it, and honest about which it
-//! is being at any moment.
+//! [`Strategy::Exhaustive`] and [`Strategy::Wagner`] provably minimize
+//! `Σ_t costs[2t + c_t]` and are the strategies entitled to the
+//! maximum-likelihood label. [`Strategy::Syndrome`] and [`Strategy::Plotkin`]
+//! are bounded-distance strategies — honest about not guaranteeing the global
+//! cost minimum across all inputs.
 //!
-//! Arithmetic discipline: costs are only added (fixed coordinate order) and
-//! compared; every other quantity here is an integer. Two peers on different
-//! architectures run these functions bit-identically.
+//! Arithmetic discipline: costs are only added, subtracted, compared, and
+//! negated (fixed coordinate order); every other quantity here is an integer.
+//! Two peers on different architectures run these functions bit-identically.
 
 // Index arithmetic narrows `u32` shift results into `usize` on values bounded
 // by the code length and byte count; every conversion is exact for every
@@ -24,12 +24,12 @@ use lattica_engine::DecodeError;
 
 /// How a binary code decodes a cost table.
 ///
-/// The split is the honesty contract: a [`Strategy::Exhaustive`] code is
-/// maximum-likelihood through
-/// [`ConstructionA`](lattica_engine::ConstructionA); a [`Strategy::Syndrome`]
-/// code is bounded-distance with radius `(d − 1) / 2`, and every surface that
-/// reports which kind of decoder ran reads it from here.
+/// The split is the honesty contract: [`Strategy::Exhaustive`] and
+/// [`Strategy::Wagner`] are maximum-likelihood through
+/// [`ConstructionA`](lattica_engine::ConstructionA); [`Strategy::Syndrome`]
+/// and [`Strategy::Plotkin`] are bounded-distance decoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Strategy {
     /// Enumerate all codewords in Gray order and keep the cost minimum; ties
     /// keep the smallest message index. Provably minimizing, so
@@ -41,6 +41,21 @@ pub enum Strategy {
     /// Hamming families (weight `<= 1` leaders for plain Hamming; weight `<= 2`
     /// frozen leaders for extended Hamming).
     Syndrome,
+    /// Exact `O(n)` Wagner maximum-likelihood decoding for full-space and
+    /// single-parity-check codes. Ties go to zero and then to the lowest
+    /// coordinate index; provably minimizing, so maximum-likelihood.
+    Wagner,
+    /// Recursive soft min-sum Plotkin `(u | u ^ v)` decoding for Reed–Muller
+    /// codes `RM(r, m)`. Runs in `O(n log n)` with full Euclidean packing
+    /// radius `sqrt(2^(m - r)) / 2`, without claiming global ML optimality.
+    Plotkin,
+}
+
+/// Which `O(n)` exact ML rule [`Strategy::Wagner`] executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WagnerKind {
+    Full,
+    SingleParityCheck,
 }
 
 /// `log2` of the largest codebook the exhaustive strategy will enumerate.
@@ -202,6 +217,163 @@ pub(crate) fn syndrome(
         flip(position_of(syndrome, information), out);
     }
     Ok(())
+}
+
+/// Exact `O(n)` Wagner maximum-likelihood decode for `full` and
+/// `single_parity_check` codes.
+///
+/// Ties go to `0`; for single parity check, parity-flip ties go to the lowest
+/// coordinate index.
+///
+/// # Errors
+///
+/// - [`DecodeError::LengthMismatch`] when `costs` is not `2 · n` or `out` is
+///   not `n`.
+/// - [`DecodeError::NonFinite`] when any cost is `NaN` or infinite.
+/// - [`DecodeError::CoordinateOutOfRange`] when any cost difference overflows
+///   `f64`.
+///
+/// A rejected call leaves `out` untouched.
+pub(crate) fn wagner(
+    n: usize,
+    kind: WagnerKind,
+    costs: &[f64],
+    out: &mut [u32],
+) -> Result<(), DecodeError> {
+    validate(costs, out, n)?;
+
+    match kind {
+        WagnerKind::Full => {
+            for (t, slot) in out.iter_mut().enumerate() {
+                *slot = u32::from(costs[2 * t] > costs[2 * t + 1]);
+            }
+        }
+        WagnerKind::SingleParityCheck => {
+            for t in 0..n {
+                if !(costs[2 * t + 1] - costs[2 * t]).is_finite() {
+                    return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
+                }
+            }
+            let mut parity = 0u32;
+            let mut best_t = 0usize;
+            let mut best_penalty = f64::INFINITY;
+            for (t, slot) in out.iter_mut().enumerate() {
+                let bit = u32::from(costs[2 * t] > costs[2 * t + 1]);
+                *slot = bit;
+                parity ^= bit;
+                let penalty = (costs[2 * t + 1] - costs[2 * t]).abs();
+                if penalty < best_penalty {
+                    best_penalty = penalty;
+                    best_t = t;
+                }
+            }
+            if parity == 1 {
+                out[best_t] ^= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursive soft min-sum Plotkin `(u | u ^ v)` decoder for `RM(r, m)`.
+///
+/// Uses fixed stack workspaces bounded by `1 << 10 = 1024` coordinates (`16 KiB`
+/// total), zero heap allocation, and deterministic `K4`-compliant arithmetic.
+///
+/// # Errors
+///
+/// - [`DecodeError::LengthMismatch`] when `costs` is not `2 · n` or `out` is
+///   not `n`.
+/// - [`DecodeError::NonFinite`] when any cost is `NaN` or infinite.
+/// - [`DecodeError::CoordinateOutOfRange`] when any cost difference or
+///   worst-case LLR sum could overflow `f64`.
+///
+/// A rejected call leaves `out` untouched.
+pub(crate) fn plotkin(r: u32, m: u32, costs: &[f64], out: &mut [u32]) -> Result<(), DecodeError> {
+    let n = 1usize << m;
+    validate(costs, out, n)?;
+
+    let mut llr = [0.0_f64; super::BINARY_MAX_LENGTH];
+    let mut worst_abs_sum = 0.0_f64;
+    for t in 0..n {
+        let diff = costs[2 * t + 1] - costs[2 * t];
+        if !diff.is_finite() {
+            return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
+        }
+        worst_abs_sum += diff.abs();
+        if !worst_abs_sum.is_finite() {
+            return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
+        }
+        llr[t] = diff;
+    }
+
+    let mut work = [0.0_f64; super::BINARY_MAX_LENGTH];
+    plotkin_rec(r, m, &llr[..n], &mut work[..n], out);
+    Ok(())
+}
+
+/// Recursive min-sum Plotkin core over pre-validated finite LLRs (`cost(1) - cost(0)`).
+fn plotkin_rec(r: u32, m: u32, llr: &[f64], work: &mut [f64], out: &mut [u32]) {
+    let len = llr.len();
+    if r == 0 {
+        let mut sum = 0.0_f64;
+        for &val in llr {
+            sum += val;
+        }
+        out.fill(u32::from(sum < 0.0));
+        return;
+    }
+    if r == m {
+        for (slot, &val) in out.iter_mut().zip(llr) {
+            *slot = u32::from(val < 0.0);
+        }
+        return;
+    }
+    if r + 1 == m {
+        let mut parity = 0u32;
+        let mut best_t = 0usize;
+        let mut best_abs = f64::INFINITY;
+        for (t, (slot, &val)) in out.iter_mut().zip(llr).enumerate() {
+            let bit = u32::from(val < 0.0);
+            *slot = bit;
+            parity ^= bit;
+            let mag = val.abs();
+            if mag < best_abs {
+                best_abs = mag;
+                best_t = t;
+            }
+        }
+        if parity == 1 {
+            out[best_t] ^= 1;
+        }
+        return;
+    }
+
+    let half = len / 2;
+    let (cur_work, child_work) = work.split_at_mut(half);
+    let (out_u, out_v) = out.split_at_mut(half);
+
+    for (t, slot) in cur_work.iter_mut().enumerate() {
+        let a = llr[t];
+        let b = llr[t + half];
+        let mag = a.abs().min(b.abs());
+        let neg = (a < 0.0) ^ (b < 0.0);
+        *slot = if neg { -mag } else { mag };
+    }
+    plotkin_rec(r - 1, m - 1, cur_work, child_work, out_v);
+
+    for (t, slot) in cur_work.iter_mut().enumerate() {
+        *slot = if out_v[t] == 0 {
+            llr[t] + llr[t + half]
+        } else {
+            llr[t] - llr[t + half]
+        };
+    }
+    plotkin_rec(r, m - 1, cur_work, child_work, out_u);
+
+    for (v_slot, &u_bit) in out_v.iter_mut().zip(out_u.iter()) {
+        *v_slot ^= u_bit;
+    }
 }
 
 /// The position whose check value is `s`, for `s ≠ 0`.

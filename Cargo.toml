@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
-description = "Binary Construction A lattice codes and exact self-similar nested-lattice modems over AWGN."
+description = "Euclidean lattice codes (Constructions A–D, optional sparse-graph LDLCs) and shaped nested-lattice modems over AWGN."
 repository = "https://github.com/nanithefkuc/latticode"
 readme = "README.md"
 keywords = ["lattice", "coding-theory", "fec", "awgn", "modem"]
@@ -19,12 +19,15 @@ include = [
     "/README.md",
     "/LICENSE",
     "/CHANGELOG.md",
+    "/BENCHMARKS.md",
 ]
 
 [features]
 default = ["simd"]
 # Forward SIMD acceleration to lower layers (`latticode` itself owns no SIMD).
-simd = ["lattica/simd", "lattica-engine/simd", "gfm/simd"]
+simd = ["lattica/simd", "lattica-engine/simd", "gfm/simd", "fgraph?/simd", "bp-engine?/simd"]
+# Opt-in sparse-graph low-density lattice codes (LDLC) over `fgraph` and `bp-engine::continuous`.
+ldlc = ["dep:fgraph", "dep:bp-engine"]
 
 [dependencies]
 # Exact lattice arithmetic, bases, Gram matrices, Construction A HNF, transforms.
@@ -33,6 +36,13 @@ lattica = { version = "1.2.0", default-features = false }
 lattica-engine = { version = "0.1.0", default-features = false }
 # GF(2) dense bit-matrix storage and PLE elimination.
 gfm = { version = "2.2.3", default-features = false, features = ["std"] }
+# Optional sparse Tanner graph topology and deterministic RNG for `ldlc`.
+fgraph = { version = "0.1.0", default-features = false, optional = true }
+# Optional continuous Gaussian-mixture belief propagation for `ldlc`.
+bp-engine = { version = "0.1.1", default-features = false, features = ["continuous"], optional = true }
+
+[dev-dependencies]
+wchannel = { git = "https://github.com/nanithefkuc/wchannel", tag = "v0.2.0" }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -66,5 +76,5 @@ debug = true
 lto = "thin"
 
 [package.metadata.docs.rs]
-features = ["simd"]
+features = ["simd", "ldlc"]
 rustdoc-args = ["--cfg", "docsrs"]
