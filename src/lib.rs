@@ -1,77 +1,83 @@
-//! Lattice codes from Constructions A–D over the AWGN channel.
+//! Euclidean lattice code constructions (A, B, C, and D), shaped nested-lattice
+//! modems, and optional sparse-graph low-density lattice codes (`ldlc`) over AWGN.
 //!
-//! > `latticode` is a codec, not a library of mathematics. Lattice
-//! > arithmetic — bases, Gram matrices, exact integer linear algebra,
-//! > reduction, the code-free Construction A/D generators — comes from
-//! > `lattica`. Every selection of a lattice point from a real target —
-//! > nearest, listed, maximum-likelihood, `mod Λ`, dithered shaping — comes
-//! > from `lattice-engine`. GF(2)/GF(2^m) code algebra comes from `gfm` and
-//! > `fgf`. This crate owns the code families, the codeword↔lattice mapping,
-//! > Constructions A–D as channel codecs, rate adaptation, and the
-//! > message↔coset wire format. It contains no `unsafe` and no SIMD.
+//! > `latticode` is a codec layer, not a library of mathematics. Exact
+//! > lattice arithmetic — bases, Gram matrices, coordinate solves, exact
+//! > enumeration, Construction A/B/D HNF generators — comes from [`lattica`].
+//! > Every real-vector lattice-point decision and `mod Λ` shaping step builds
+//! > on [`lattica_engine`]. GF(2) dense bit-matrix algebra comes from [`gfm`].
+//! > When the optional `ldlc` feature is enabled, sparse factor-graph topology
+//! > comes from `fgraph` and continuous Gaussian-mixture belief propagation
+//! > comes from `bp-engine`. This crate owns the binary code family adapters,
+//! > the frozen codeword↔lattice wire format, Construction A/B/C/D channel
+//! > coding, optional sparse-graph LDLC ensembles and triangular shaping, rate
+//! > and gain accounting, the deterministic dither stream, and exact
+//! > self-similar nested-lattice modems. It contains no `unsafe` and no
+//! > crate-owned SIMD.
 //!
-//! # What that means
+//! # Scope (`0.1.0`)
 //!
-//! A lattice code transmits bits as points of a fine lattice `Λ_f` reduced
-//! modulo a coarse shaping lattice `Λ_s ⊆ Λ_f`. The codebook is the finite
-//! quotient `Λ_f / Λ_s`. Constructions A–D build `Λ_f` from error-correcting
-//! codes:
+//! A nested-lattice codec transmits bits as coset points of a fine lattice
+//! `Λ_f` reduced modulo a coarse shaping sublattice `Λ_s = M·Λ_f`:
 //!
-//! - **Construction A** — `Λ = q·Z^n + lift(C)` for a linear code `C` over
-//!   `Z_q`; decode through `lattice-engine`'s soft-decision
-//!   `CodeMembership` seam.
-//! - **Construction B** — the even-weight refinement with the coordinate-sum
-//!   congruence `Σx_i ≡ 0 (mod 4)`.
-//! - **Construction C** — the multilevel code formula, a constellation that
-//!   is a lattice exactly when the level chain is Schur-closed.
-//! - **Construction D** — the multilevel lattice from a nested chain of
-//!   codes, decoded stage by stage.
+//! - **Code families ([`family`])** — zero, repetition, full, single-parity-check,
+//!   Hamming, extended Hamming, general Reed–Muller `RM(r, m)`, the extended
+//!   binary Golay code `[24, 12, 8]`, and normalized caller generators over
+//!   `GF(2)`, implementing [`lattica_engine::CodeMembership`] with honestly
+//!   labeled maximum-likelihood (`Strategy::Exhaustive`, `Strategy::Wagner`,
+//!   exact single-codeword / repetition) and bounded-distance
+//!   (`Strategy::Plotkin`, `Strategy::Syndrome`) decoders.
+//! - **Constructions A, B, C, and D ([`construction`])** —
+//!   - [`LatticeA`]: `Λ_A = 2·Z^n + lift(C)` built from
+//!     [`lattica::construct::construction_a_basis`].
+//!   - [`LatticeB`]: `Λ_B = { x ∈ Z^n : x mod 2 ∈ C, Σ x_t ≡ 0 (mod 4) }`
+//!     built from [`lattica::construct::construction_b_basis`].
+//!   - [`ConstellationC`]: multi-level binary coset coding `2^a·Z^n + Σ_j 2^j·C_j`
+//!     with Schur-closure lattice predicate and sequential multistage decoding.
+//!   - [`LatticeD`]: nested-chain lattice `2^a·Z^n + span_Z { 2^j·b_i }` built
+//!     from [`lattica::construct::construction_d_basis`].
+//! - **Nested-lattice modem ([`modem`])** — Erez–Zamir self-similar
+//!   modulation over `Λ_f / M·Λ_f` with exact rational/integer coordinate
+//!   recovery via [`lattica::basis::CoordinateMap`], power-of-two `Scale`/`M`,
+//!   MMSE scaling, transactional batch decoding, and zero steady-state heap
+//!   allocation.
+//! - **Sparse-graph LDLCs (`ldlc`, feature-gated)** — opt-in Sommer–Feder–Shalvi
+//!   low-density lattice codes (`LdlcLattice`, `TriangularLdlc`), deterministic
+//!   Latin-square and degree-capped lower-triangular expander ensembles, `O(dn)`
+//!   triangular hypercube shaping with recursive `PinnedZero` tail dither, and
+//!   parametric Gaussian-mixture BP decoding via `bp-engine::continuous`.
 //!
-//! The modem side is the Erez–Zamir scheme: a dither uniform over the
-//! shaping Voronoi region makes the transmitted signal power exact and
-//! independent of the message, an MMSE scaling turns the channel into
-//! modulo-lattice noise, and a lattice decode recovers the coset.
+//! Construction D' and non-binary (`q > 2`) algebraic lifts are deferred to future
+//! releases.
 //!
 //! # Wire properties
 //!
-//! Two independent implementations of this codec must agree on: the
-//! `GF(2^m) → Z_{2^m}` representation maps ([`wire`]), the residue
-//! convention (canonical for membership, centered for coset leaders), the
-//! coset ordering, the Construction D level order, and the dither stream.
-//! Each is specified, frozen, and guarded by fixtures; changing one is a
-//! version break, not a refactor. Decision paths use IEEE-exact operations
-//! only (add, subtract, multiply, compare, round) — no fused multiply-add,
-//! no reassociation — so two peers on different architectures decode a
-//! boundary identically, inheriting the guarantee `lattice-engine` froze for
-//! its tie rules.
+//! Two independent implementations of this codec agree bit-for-bit on: the
+//! canonical membership and centered transmission residue rules ([`wire`]),
+//! the little-endian generator row / message bit mapping ([`family`]), the
+//! Cartan-aligned `E_8` basis convention ([`modem::VoronoiCodec::e8`]), and
+//! the dither stream ([`dither`]). Each is frozen behind independent fixtures.
 //!
-//! Decoded codewords are decisions about noisy inputs, not authenticated
-//! data; FEC supplies no integrity.
-//!
-//! # Status
-//!
-//! Early development. The binary code families — Hamming, extended Hamming,
-//! first-order Reed–Muller, and caller-supplied generators — implement the
-//! engine's [`CodeMembership`](lattice_engine::CodeMembership) seam with
-//! honestly labeled maximum-likelihood and bounded-distance decoders. The
-//! constructions and the modem land incrementally, correctness gated on
-//! reproducing published lattice identities and constants (never on
-//! asserting this crate's own output).
+//! Decoded codewords and modem cosets are decisions about noisy inputs, not
+//! authenticated data; FEC supplies no integrity.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod account;
 pub mod construction;
 pub mod dither;
 pub mod error;
 pub mod family;
+#[cfg(feature = "ldlc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ldlc")))]
+pub mod ldlc;
 pub mod modem;
 pub mod wire;
 
 pub use account::{Gains, nominal_coding_gain};
-pub use construction::LatticeA;
+pub use construction::{ConstellationC, LatticeA, LatticeB, LatticeD};
 pub use dither::DitherStream;
 pub use error::{CodecError, ConfigError};
-pub use family::{BinaryCode, EXHAUSTIVE_CEILING, EXHAUSTIVE_CEILING_LOG, Strategy};
+pub use family::{BinaryCode, Strategy};
 pub use modem::{ModemScratch, VoronoiCodec, mmse_alpha};
-pub use wire::{binary_modulus, pack_bits, unpack_bits};

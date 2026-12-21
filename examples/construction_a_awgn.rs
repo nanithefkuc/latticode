@@ -1,31 +1,13 @@
-//! Phase gate: Construction A end to end, shaped three ways.
+//! Release gate: Construction A end to end, shaped three ways.
 //!
-//! The decisive measurement of the codec layer. A binary code becomes a
-//! Construction A fine lattice; the nested-lattice modem shapes it, sends it
-//! over AWGN, and decodes it back to the message. The gate is a **published
-//! constant**: the `E_8`-shaped Construction A modem must beat a cube-shaped
-//! modem of the same rate by the `0.6539 dB` shaping gain of the `E_8`
-//! Voronoi region, measured end to end through the public API.
-//!
-//! ```text
-//! coding lattice   Λ_f = A([8,4,4])   (engine ConstructionA, lattica basis)
-//! shaping lattice  Λ_s = M · Λ_f      (engine Scaled)
-//! codebook         Λ_f / Λ_s, of size M^8
-//! encode           x = (t − d) mod Λ_s,  d = fold(stream, parallelepiped)
-//! channel          y = x + n,  n ~ N(0, σ²I)
-//! decode           y′ = (α·y + d) mod Λ_s,  α = SNR/(1+SNR)
-//!                  t̂ = Q_{Λ_f}(y′),  message = coords(t̂) mod M
-//! ```
-//!
-//! Three shapings are compared at the same rate (2 bits/dimension): the cube
-//! (`Z^n`, no shaping gain), `E_8` (via Construction A of the `[8,4,4]`
-//! code), and `BW_16` (via the engine's maximum-likelihood `BarnesWall16`).
+//! A binary code becomes a Construction A fine lattice; [`VoronoiCodec`] shapes
+//! it, sends it over AWGN, and decodes it back to the message. The gate checks
+//! the published shaping gains (`0.0000 dB` for `Z^8`, `0.6539 dB` for
+//! Construction A `E_8`, and `0.8640 dB` for `BW_16`), noiseless round-trip
+//! fidelity, and high-SNR AWGN decoding through the public API.
 //!
 //! Run with `cargo run --release --example construction_a_awgn`.
 
-// A simulation converts between message indices, lattice coordinates, and
-// real samples constantly; every cast is on a small bounded value, and the
-// statistics may use any arithmetic.
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 #![allow(
     clippy::cast_precision_loss,
@@ -34,19 +16,17 @@
 )]
 
 use std::cell::RefCell;
-use std::time::Instant;
 
-use lattica::named::{BW16_NUMERATORS, bw16, e8 as e8_gram, zn, zn_basis};
-use lattice_engine::{AmbientScratch, BarnesWall16, DecodeError, Quantizer, Scratch, Zn};
+use lattica::named::{bw16, bw16_scaled, e8 as e8_gram, zn};
+use lattica_engine::{AmbientScratch, BarnesWall16, DecodeError, Quantizer, Scratch};
 use latticode::{
     BinaryCode, DitherStream, LatticeA, ModemScratch, VoronoiCodec, nominal_coding_gain,
 };
 
-/// Shaping scale: a power of two keeps the engine's `Scaled` division exact.
+/// Shaping scale: a power of two keeps `Scaled` division and binary64 exact.
 const M: i64 = 4;
 
-/// xorshift64 with polar Box–Muller, for the message and noise draws. Not the
-/// dither: the dither comes from the modem's frozen `DitherStream`.
+/// xorshift64 with polar Box–Muller for test message and noise draws.
 struct Rng {
     state: u64,
     spare: Option<f64>,
@@ -68,11 +48,11 @@ impl Rng {
     }
 
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+        ((self.next_u64() >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
     }
 
     fn below(&mut self, bound: u64) -> u64 {
-        (self.unit() * bound as f64) as u64
+        self.next_u64() % bound
     }
 
     fn normal(&mut self) -> f64 {
@@ -93,11 +73,6 @@ impl Rng {
 }
 
 /// A `Quantizer` view of the engine's maximum-likelihood `BarnesWall16`.
-///
-/// `BarnesWall16` exposes an ambient enumerator with its own node budget and
-/// scratch, not the closed-form `Quantizer` seam. The modem is generic over
-/// `Quantizer`, so this adapter composes the two — no geometry of its own,
-/// only the budget and the interior scratch the trait's `&self` needs.
 struct Bw16Quantizer {
     inner: BarnesWall16,
     scratch: RefCell<AmbientScratch>,
@@ -112,15 +87,6 @@ impl Bw16Quantizer {
             budget: 1 << 20,
         }
     }
-
-    /// The real generator the modem lays cosets and dithers on: the published
-    /// numerators divided by two (`BW_16 = numerators / 2`).
-    fn generator() -> Vec<f64> {
-        BW16_NUMERATORS
-            .iter()
-            .map(|&v| f64::from(v) / 2.0)
-            .collect()
-    }
 }
 
 impl Quantizer for Bw16Quantizer {
@@ -129,7 +95,6 @@ impl Quantizer for Bw16Quantizer {
     }
 
     fn scale(&self) -> i64 {
-        // The enumerator returns twice the ambient coordinates.
         2
     }
 
@@ -145,7 +110,7 @@ impl Quantizer for Bw16Quantizer {
     }
 }
 
-/// The average transmitted power per dimension and its standard error.
+/// Average transmitted power per dimension and its standard error.
 fn measure_power<Q: Quantizer>(
     modem: &VoronoiCodec<Q>,
     seed: u64,
@@ -153,7 +118,7 @@ fn measure_power<Q: Quantizer>(
     samples: usize,
 ) -> (f64, f64) {
     let dim = modem.dim();
-    let codebook = modem.codebook() as u64;
+    let codebook = u64::try_from(modem.codebook()).expect("codebook fits u64");
     let mut rng = Rng::new(seed);
     let mut stream = DitherStream::new(dither_seed, 0).expect("nonzero seed");
     let mut scratch = ModemScratch::new(dim);
@@ -182,15 +147,55 @@ fn measure_power<Q: Quantizer>(
     (power, standard_error)
 }
 
-/// The shaping gain in decibels, against a cube of the shaping lattice's
-/// covolume: `10·log10( V_s^(2/n) / 12 / P )`.
+/// Shaping gain in decibels against a cube of `V_s = M^n · V_f`:
+/// `10 · log10( V_s^(2/n) / 12 / P )`.
 fn shaping_gain_db(power: f64, covolume_fine: f64, dim: usize) -> f64 {
     let vs = (M as f64).powf(dim as f64) * covolume_fine;
     let cube_power = vs.powf(2.0 / dim as f64) / 12.0;
     10.0 * (cube_power / power).log10()
 }
 
-/// A word-error-rate row: sigma, SNR in dB, errors, trials.
+/// Verifies zero word errors on a noiseless (`snr = +inf`) channel.
+fn check_noiseless<Q: Quantizer>(
+    name: &str,
+    modem: &VoronoiCodec<Q>,
+    seed: u64,
+    dither_seed: u64,
+    trials: usize,
+) {
+    let dim = modem.dim();
+    let codebook = u64::try_from(modem.codebook()).expect("codebook fits u64");
+    let mut rng = Rng::new(seed);
+    let mut stream = DitherStream::new(dither_seed, 0).unwrap();
+    let mut scratch = ModemScratch::new(dim);
+    let mut dither = vec![0.0f64; dim];
+    let mut transmitted = vec![0.0f64; dim];
+    let mut coords = vec![0i64; dim];
+
+    for trial in 0..trials {
+        let message = u128::from(rng.below(codebook));
+        modem
+            .dither_into(&mut stream, &mut dither, &mut scratch)
+            .unwrap();
+        modem
+            .encode_into(message, &dither, &mut transmitted, &mut scratch)
+            .unwrap();
+        let recovered = modem
+            .decode_into(
+                f64::INFINITY,
+                &transmitted,
+                &dither,
+                &mut coords,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(
+            recovered, message,
+            "{name} noiseless trial {trial} failed to recover message"
+        );
+    }
+}
+
 struct WerRow {
     sigma: f64,
     snr_db: f64,
@@ -198,7 +203,6 @@ struct WerRow {
     trials: usize,
 }
 
-/// Word-error rate over AWGN at each sigma, at matched power `power`.
 fn measure_wer<Q: Quantizer>(
     modem: &VoronoiCodec<Q>,
     power: f64,
@@ -208,7 +212,7 @@ fn measure_wer<Q: Quantizer>(
     trials: usize,
 ) -> Vec<WerRow> {
     let dim = modem.dim();
-    let codebook = modem.codebook() as u64;
+    let codebook = u64::try_from(modem.codebook()).expect("codebook fits u64");
     let mut rng = Rng::new(seed);
     let mut stream = DitherStream::new(dither_seed, 0).expect("nonzero seed");
     let mut scratch = ModemScratch::new(dim);
@@ -266,8 +270,6 @@ fn print_wer(name: &str, rows: &[WerRow]) {
 
 fn main() {
     // ----------------------------------------------------------- fine lattices
-    // E_8 as Construction A of the [8,4,4] extended Hamming code, decoded
-    // through this crate's CodeMembership seam (exhaustive, maximum-likelihood).
     let a_e8 = LatticeA::new(
         BinaryCode::extended_hamming(3)
             .unwrap()
@@ -275,27 +277,17 @@ fn main() {
             .unwrap(),
     )
     .unwrap();
-    let e8_generator = a_e8.real_generator();
     let e8_covolume = a_e8.covolume().unwrap() as f64;
-    let e8_modem = VoronoiCodec::self_similar(a_e8.quantizer().clone(), &e8_generator, M).unwrap();
+    let e8_modem = VoronoiCodec::from_lattice_a(a_e8.clone(), M).unwrap();
 
-    // The cube: Z^8, whose Voronoi region is a cube — zero shaping gain.
-    let cube_basis = zn_basis::<i64>(8).unwrap();
-    let cube_generator: Vec<f64> = {
-        let m = cube_basis.as_matrix();
-        (0..m.rows())
-            .flat_map(|i| (0..m.cols()).map(move |j| (i, j)))
-            .map(|(i, j)| m.get(i, j) as f64)
-            .collect()
-    };
-    let cube_modem = VoronoiCodec::self_similar(Zn::new(8).unwrap(), &cube_generator, M).unwrap();
+    let cube_modem = VoronoiCodec::zn(8, M).unwrap();
 
-    // BW_16, maximum-likelihood, as a shaping lattice.
-    let bw16_generator = Bw16Quantizer::generator();
-    let bw16_modem = VoronoiCodec::self_similar(Bw16Quantizer::new(), &bw16_generator, M).unwrap();
+    let bw16_modem =
+        VoronoiCodec::from_scaled_basis(Bw16Quantizer::new(), bw16_scaled::<i64>().unwrap(), M)
+            .unwrap();
 
     println!(
-        "Construction A over AWGN, three shapings, {} bits/dimension",
+        "Construction A over AWGN, three shapings, {:.2} bits/dimension",
         e8_modem.rate()
     );
     println!();
@@ -310,28 +302,41 @@ fn main() {
     let cube_gain = shaping_gain_db(cube_power, 1.0, 8);
     let bw16_cov = nominal_coding_gain(&bw16::<i64>().unwrap())
         .unwrap()
+        .expect("BW_16 has positive dimension and nonzero vectors")
         .covolume;
     let bw16_gain = shaping_gain_db(bw16_power, bw16_cov, 16);
 
     let ln10 = core::f64::consts::LN_10;
     let e8_gain_err = 10.0 / ln10 * e8_err / e8_power;
+    let cube_gain_err = 10.0 / ln10 * cube_err / cube_power;
+    let bw16_gain_err = 10.0 / ln10 * bw16_err / bw16_power;
+    let diff_gain_err = e8_gain_err.hypot(cube_gain_err);
 
-    println!("Shaping gain ({samples} samples)");
     println!(
-        "  {:<26}{:>12}{:>14}",
-        "configuration", "gain (dB)", "published"
+        "Shaping gain ({samples} samples; {} for BW_16)",
+        samples / 2
     );
-    println!("  {:<26}{:>12.4}{:>14}", "cube (Z^8)", cube_gain, "0.0000");
     println!(
-        "  {:<26}{:>12.4}{:>14}",
-        "E_8 (Construction A)", e8_gain, "0.6539"
+        "  {:<26}{:>12}{:>14}{:>14}",
+        "configuration", "gain (dB)", "SE (dB)", "published"
     );
-    println!("  {:<26}{:>12.4}{:>14}", "BW_16", bw16_gain, "0.8640");
     println!(
-        "  E_8 beats the cube by {:.4} dB (published 0.6539)",
-        e8_gain - cube_gain
+        "  {:<26}{:>12.4}{:>14.4}{:>14}",
+        "cube (Z^8)", cube_gain, cube_gain_err, "0.0000"
     );
-    let _ = (cube_err, bw16_err);
+    println!(
+        "  {:<26}{:>12.4}{:>14.4}{:>14}",
+        "E_8 (Construction A)", e8_gain, e8_gain_err, "0.6539"
+    );
+    println!(
+        "  {:<26}{:>12.4}{:>14.4}{:>14}",
+        "BW_16", bw16_gain, bw16_gain_err, "0.8640"
+    );
+    println!(
+        "  E_8 beats the cube by {:.4} +/- {:.4} dB (published 0.6539)",
+        e8_gain - cube_gain,
+        diff_gain_err
+    );
     println!();
 
     // ----------------------------------------------------------------- gamma_c
@@ -342,10 +347,23 @@ fn main() {
         ("A([8,4,4])", a_e8.gram().clone()),
         ("BW_16", bw16::<i64>().unwrap()),
     ] {
-        let g = nominal_coding_gain(&gram).unwrap();
+        let g = nominal_coding_gain(&gram)
+            .unwrap()
+            .expect("named lattice has positive rank and nonzero short vectors");
         println!("  {name:<26}{:>12.4} dB", g.nominal_coding_gain_db);
     }
     println!();
+
+    // -------------------------------------------------------------- noiseless
+    check_noiseless("cube (Z^8)", &cube_modem, 0xFACE_0001, 0xCAFE_0001, 2_000);
+    check_noiseless(
+        "E_8 (Construction A)",
+        &e8_modem,
+        0xFACE_0002,
+        0xCAFE_0002,
+        2_000,
+    );
+    check_noiseless("BW_16", &bw16_modem, 0xFACE_0003, 0xCAFE_0003, 500);
 
     // -------------------------------------------------------------------- WER
     let sigmas = [0.40f64, 0.32, 0.26, 0.21, 0.17];
@@ -377,93 +395,43 @@ fn main() {
     print_wer("E_8 Construction A, M=4", &e8_wer);
     print_wer("BW_16, M=4", &bw16_wer);
 
-    // ------------------------------------------------------------- throughput
-    // The cube modem's fine lattice (Z^n) has an engine batch kernel, so the
-    // batch decode routes 16 vectors through one dispatch. Measured against
-    // the per-vector loop.
-    let dim = 8usize;
-    let batch = 16usize;
-    let reps = 40_000usize;
-    let mut scratch = ModemScratch::new(dim);
-    let mut stream = DitherStream::new(0x7000_0001, 0).unwrap();
-    let mut rng = Rng::new(0x7000_0002);
-    let mut received = vec![0.0f64; batch * dim];
-    let dithers = vec![0.0f64; batch * dim];
-    let mut single = vec![0.0f64; dim];
-    for v in 0..batch {
-        cube_modem
-            .dither_into(&mut stream, &mut single, &mut scratch)
-            .unwrap();
-        cube_modem
-            .encode_into(
-                u128::from(rng.below(cube_modem.codebook() as u64)),
-                &single,
-                &mut received[v * dim..v * dim + dim],
-                &mut scratch,
-            )
-            .unwrap();
-    }
-    let mut coords = vec![0i64; batch * dim];
-    let mut messages = vec![0u128; batch];
-
-    // Warm.
-    cube_modem
-        .decode_batch_into(
-            50.0,
-            &received,
-            &dithers,
-            &mut coords,
-            &mut messages,
-            &mut scratch,
-        )
-        .unwrap();
-
-    let start = Instant::now();
-    for _ in 0..reps {
-        cube_modem
-            .decode_batch_into(
-                50.0,
-                &received,
-                &dithers,
-                &mut coords,
-                &mut messages,
-                &mut scratch,
-            )
-            .unwrap();
-    }
-    let batch_ns = start.elapsed().as_nanos() as f64 / (reps * batch) as f64;
-
-    let mut one_coords = vec![0i64; dim];
-    let start = Instant::now();
-    for _ in 0..reps {
-        for v in 0..batch {
-            cube_modem
-                .decode_into(
-                    50.0,
-                    &received[v * dim..v * dim + dim],
-                    &dithers[v * dim..v * dim + dim],
-                    &mut one_coords,
-                    &mut scratch,
-                )
-                .unwrap();
-        }
-    }
-    let single_ns = start.elapsed().as_nanos() as f64 / (reps * batch) as f64;
-
-    println!("Decode throughput (cube modem, Z^8 batch kernel, {batch}-vector batches)");
-    println!("  per-vector   {single_ns:>8.1} ns/vector");
-    println!("  batched      {batch_ns:>8.1} ns/vector");
-    println!("  speedup      {:>8.2}x", single_ns / batch_ns);
-    println!();
-
     // ------------------------------------------------------------------- gate
-    assert!(
-        (e8_gain - 0.6539).abs() < 5.0 * e8_gain_err.max(0.003),
-        "E_8 Construction A shaping gain {e8_gain:.4} dB is not the published 0.6539 dB"
+    assert_eq!(
+        e8_wer.last().unwrap().errors,
+        0,
+        "E_8 Construction A had errors at sigma=0.17"
+    );
+    assert_eq!(
+        bw16_wer.last().unwrap().errors,
+        0,
+        "BW_16 had errors at sigma=0.17"
     );
     assert!(
-        cube_gain.abs() < 0.02,
-        "cube shaping gain {cube_gain:.4} dB is not zero"
+        cube_wer.last().unwrap().errors > e8_wer.last().unwrap().errors,
+        "E_8 Construction A should outperform Z^8 at sigma=0.17"
     );
-    println!("PASS: the E_8-shaped Construction A modem reproduces the published shaping gain.");
+    assert!(
+        (e8_gain - 0.6539).abs() < 5.0 * e8_gain_err,
+        "E_8 Construction A shaping gain {e8_gain:.4} dB outside 5*SE ({:.4} dB) of 0.6539 dB",
+        5.0 * e8_gain_err
+    );
+    assert!(
+        cube_gain.abs() < 5.0 * cube_gain_err,
+        "cube shaping gain {cube_gain:.4} dB outside 5*SE ({:.4} dB) of 0.0000 dB",
+        5.0 * cube_gain_err
+    );
+    assert!(
+        ((e8_gain - cube_gain) - 0.6539).abs() < 5.0 * diff_gain_err,
+        "E_8 - cube gain {:.4} dB outside 5*SE ({:.4} dB) of 0.6539 dB",
+        e8_gain - cube_gain,
+        5.0 * diff_gain_err
+    );
+    assert!(
+        (bw16_gain - 0.8640).abs() < 5.0 * bw16_gain_err,
+        "BW_16 shaping gain {bw16_gain:.4} dB outside 5*SE ({:.4} dB) of 0.8640 dB",
+        5.0 * bw16_gain_err
+    );
+    println!(
+        "PASS: Construction A and named modems reproduce published shaping gains and decode cleanly."
+    );
 }

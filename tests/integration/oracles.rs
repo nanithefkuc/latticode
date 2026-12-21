@@ -5,19 +5,48 @@
 //! packed words — no `gfm`, no crate internals — so agreement between them
 //! and the crate is a differential result, not a tautology.
 
-// Test-support code: the panics are assertion failures against corrupt
-// fixtures, and functions are consumed by the batteries that include this
-// module (not necessarily all of them by each).
 #![allow(dead_code)]
 #![allow(clippy::missing_panics_doc, clippy::must_use_candidate)]
 #![allow(clippy::as_conversions, clippy::cast_possible_truncation)]
 
+use latticode::BinaryCode;
+
+/// Converts `gfm` byte-packed rows into `n.div_ceil(64)` little-endian `u64`
+/// words per row.
+pub fn packed_generator_words(code: &BinaryCode) -> Vec<u64> {
+    let (k, n) = (code.dimension(), code.length());
+    let words_per_row = n.div_ceil(64);
+    let mut words = Vec::with_capacity(k * words_per_row);
+    for row in 0..k {
+        let bytes = code.generator().row(row);
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_le_bytes(buf));
+        }
+    }
+    words
+}
+
+/// Converts `rows` rows of `cols.div_ceil(64)` little-endian `u64` words into
+/// `rows * cols.div_ceil(8)` LSB-first byte rows for `gfm::bits::BitMatrix`.
+pub fn pack_u64_rows_to_bytes(rows: usize, cols: usize, words: &[u64]) -> Vec<u8> {
+    let words_per_row = cols.div_ceil(64);
+    let bytes_per_row = cols.div_ceil(8);
+    assert_eq!(words.len(), rows * words_per_row);
+    let mut out = Vec::with_capacity(rows * bytes_per_row);
+    for row in 0..rows {
+        let mut row_bytes = Vec::with_capacity(words_per_row * 8);
+        for &word in &words[row * words_per_row..(row + 1) * words_per_row] {
+            row_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&row_bytes[..bytes_per_row]);
+    }
+    out
+}
+
 /// Enumerates every codeword of a packed generator, message `u` at index
 /// `u`, with `u` read as a little-endian bit integer.
-///
-/// `words` is row-major with `n.div_ceil(64)` words per row, bit `t` of a
-/// row in bit `t % 64` of word `t / 64` — the stack-wide packing
-/// convention, implemented here from scratch.
 pub fn codewords(k: usize, n: usize, words: &[u64]) -> Vec<Vec<u32>> {
     let per_row = n.div_ceil(64);
     assert_eq!(words.len(), k * per_row, "packed generator shape");
@@ -41,6 +70,10 @@ pub fn codewords(k: usize, n: usize, words: &[u64]) -> Vec<Vec<u32>> {
 /// The cost minimum over a codeword list, ties to the lowest message index.
 pub fn argmin(codewords: &[Vec<u32>], costs: &[f64]) -> usize {
     assert!(!codewords.is_empty(), "oracle needs a codebook");
+    assert!(
+        costs.iter().all(|c| c.is_finite()),
+        "oracle costs must be finite"
+    );
     let mut best = 0;
     let mut best_cost = cost_of(&codewords[0], costs);
     for (index, codeword) in codewords.iter().enumerate().skip(1) {
@@ -53,8 +86,7 @@ pub fn argmin(codewords: &[Vec<u32>], costs: &[f64]) -> usize {
     best
 }
 
-/// `Σ_t costs[2t + c_t]` in ascending coordinate order — the same
-/// summation order the crate's decoder promises.
+/// `Σ_t costs[2t + c_t]` in ascending coordinate order.
 fn cost_of(codeword: &[u32], costs: &[f64]) -> f64 {
     let mut total = 0.0;
     for (t, &bit) in codeword.iter().enumerate() {
