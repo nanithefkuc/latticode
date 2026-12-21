@@ -947,3 +947,31 @@ fn ldlc_decode_dithered_dimension_mismatch_guards() {
         Err(CodecError::LengthMismatch { .. })
     ));
 }
+
+#[test]
+fn round_integers_covers_all_staging_buckets_and_fallback() {
+    for dim in [100usize, 300, 1025] {
+        let row_ptr: Vec<usize> = (0..=dim).collect();
+        let col_idx: Vec<u32> = (0..dim).map(|i| u32::try_from(i).unwrap()).collect();
+        let weights = vec![1.0_f64; dim];
+        let lat = LdlcLattice::from_csr(dim, &row_ptr, &col_idx, &weights, Some(0.0)).unwrap();
+        let x: Vec<f64> = (0..dim)
+            .map(|i| f64::from(u32::try_from(i % 7).unwrap()) - 3.1)
+            .collect();
+        let mut out = vec![0_i64; dim];
+        lat.round_integers_into(&x, &mut out).unwrap();
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, i64::try_from(i % 7).unwrap() - 3);
+        }
+        // Transactionality: error on last coordinate leaves `out` untouched.
+        let mut bad_x = x.clone();
+        bad_x[dim - 1] = 1e30;
+        let sentinel = vec![42_i64; dim];
+        out.copy_from_slice(&sentinel);
+        assert!(matches!(
+            lat.round_integers_into(&bad_x, &mut out),
+            Err(CodecError::BeliefPropagation(_))
+        ));
+        assert_eq!(out, sentinel);
+    }
+}

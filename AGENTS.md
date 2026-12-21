@@ -94,9 +94,9 @@ rejected calls are observable without unwinding.
 ## Dependencies, Limits, Wire Format & Gates
 
 - **Dependencies (`U4`, `U5`, `U8`):** Direct runtime dependencies use SemVer
-  caret floors: `lattica = "1.2.0"`, `lattica-engine = "0.1.0"`, and
-  `gfm = "2.2.3"` (`default-features = false`, `gfm/std`), plus optional (`ldlc`)
-  `fgraph = "0.1.0"` and `bp-engine = "0.1.1"` (`continuous`). Dev-only
+  caret floors: `lattica = "1.3.0"`, `lattica-engine = "0.1.0"`, and
+  `gfm = "2.3.0"` (`default-features = false`, `gfm/std`), plus optional (`ldlc`)
+  `fgraph = "0.1.1"` and `bp-engine = "0.1.1"` (`continuous`). Dev-only
   dependencies use released-tag `wchannel` (`v0.2.0`) and `criterion`. Default
   `simd` forwards cleanly to `lattica/simd`, `lattica-engine/simd`, `gfm/simd`,
   `fgraph?/simd`, and `bp-engine?/simd`. Never depend directly on `fgf`,

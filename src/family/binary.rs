@@ -236,10 +236,12 @@ impl BinaryCode {
     /// [`BinaryCode::reed_muller1`] bit-for-bit, and every chain `RM(r_0, m) ⊆
     /// RM(r_1, m)` is naturally row-nested.
     ///
-    /// Default decode strategy: [`Strategy::Exhaustive`] for `r <= 1`,
+    /// Default decode strategy: [`Strategy::Exhaustive`] for `r <= 1`
+    /// (accelerated by an exact Fast Walsh–Hadamard Transform at `r == 1`),
     /// [`Strategy::Wagner`] for `r >= 2` when `r >= m - 1`, and
-    /// [`Strategy::Exhaustive`] (when within the exhaustive budget) or
-    /// [`Strategy::Plotkin`] otherwise.
+    /// [`Strategy::Plotkin`] for `2 <= r <= m - 2`. Callers requiring exact
+    /// maximum-likelihood decoding for `2 <= r <= m - 2` within the exhaustive
+    /// budget may opt in via [`BinaryCode::with_strategy_exhaustive`].
     ///
     /// # Errors
     ///
@@ -291,8 +293,6 @@ impl BinaryCode {
             Strategy::Exhaustive
         } else if r >= m - 1 {
             Strategy::Wagner
-        } else if check_exhaustive_budget(length, dimension).is_ok() {
-            Strategy::Exhaustive
         } else {
             Strategy::Plotkin
         };
@@ -880,7 +880,13 @@ impl CodeMembership for BinaryCode {
 
     fn decode_costs(&self, costs: &[f64], out: &mut [u32]) -> Result<(), DecodeError> {
         match self.strategy {
-            Strategy::Exhaustive => decode::exhaustive(&self.generator, costs, out),
+            Strategy::Exhaustive => {
+                if let Some((1, m)) = self.rm_params {
+                    decode::rm1_fwht(m, costs, out)
+                } else {
+                    decode::exhaustive(&self.generator, costs, out)
+                }
+            }
             Strategy::Syndrome => {
                 let table = self
                     .syndrome

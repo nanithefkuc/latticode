@@ -80,8 +80,30 @@ opt-in sparse-graph low-density lattice codes (`ldlc`).
   - Feature-gated `ConfigError::{InvalidDegree, InvalidWeight,
     NotLowerTriangular, SingularParityCheck, Graph, BeliefPropagationConfig}`
     (preserving `Eq`) and `CodecError::{InvalidVariance, BeliefPropagation}`.
-- **Dependencies & MSRV:** SemVer caret floors `lattica = "1.2.0"`,
-  `lattica-engine = "0.1.0"`, and `gfm = "2.2.3"` (plus optional `ldlc`
-  dependencies `fgraph = "0.1.0"` and `bp-engine = "0.1.1"` with `continuous`;
+- **Dependencies & MSRV:** SemVer caret floors `lattica = "1.3.0"`,
+  `lattica-engine = "0.1.0"`, and `gfm = "2.3.0"` (plus optional `ldlc`
+  dependencies `fgraph = "0.1.1"` and `bp-engine = "0.1.1"` with `continuous`;
   dev-dep `wchannel` at tag `v0.2.0`, dropping direct `fgf` and the legacy
   `internals` feature), edition 2024, MSRV `1.93`, forwarding `simd` cleanly.
+
+### Changed
+
+- Decode first-order Reed–Muller codes `RM(1, m)` via an exact Fast
+  Walsh–Hadamard Transform under `Strategy::Exhaustive` (preserving exact ML
+  optimality and smallest-message tie-breaking).
+- Replace power-of-two `u128` division/modulo in `VoronoiCodec::leader_onto`
+  with bitmask/shift operations and early zero exit.
+- Replace fixed worst-case stack workspaces in `decode::plotkin`,
+  `ConstellationC`, `LatticeD`, and `LatticeB` with sized stack buckets, and
+  fuse `LatticeB::nearest_ml` cost and parity evaluation into one pass without
+  redundant `mod4_coord_table` recomputation.
+- Make `LdlcLattice::round_integers_into` single-pass with transactional stack
+  staging (retaining a zero-allocation two-pass fallback above dimension
+  `1024`).
+
+### Fixed
+
+- Default `BinaryCode::reed_muller(r, m)` to `Strategy::Plotkin` for all
+  `2 <= r <= m - 2` (including `RM(2, 5)` and `RM(2, 4)`), matching its
+  intended bounded-distance default; callers needing exact ML within the
+  exhaustive budget can still opt in via `with_strategy_exhaustive()`.

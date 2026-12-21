@@ -242,15 +242,25 @@ impl LatticeB {
             .into());
         }
         debug_assert!(n <= STACK_MAX_DIM);
+        match n {
+            0..=32 => Ok(self.contains_with::<32>(x)),
+            33..=64 => Ok(self.contains_with::<64>(x)),
+            65..=256 => Ok(self.contains_with::<256>(x)),
+            _ => Ok(self.contains_with::<STACK_MAX_DIM>(x)),
+        }
+    }
+
+    fn contains_with<const N: usize>(&self, x: &[i64]) -> bool {
+        let n = self.dim();
         let mut sum_mod4 = 0u64;
-        let mut bits = [0u32; STACK_MAX_DIM];
+        let mut bits = [0u32; N];
         for (&coord, bit_slot) in x.iter().zip(&mut bits[..n]) {
             // Bitmasking two's complement is exact for all `i64`, including `i64::MIN`.
             let r_t = (coord & 3).unsigned_abs();
             sum_mod4 = (sum_mod4 + r_t) & 3;
             *bit_slot = u32::from((r_t & 1) != 0);
         }
-        Ok(sum_mod4 == 0 && self.code().contains(&bits[..n]))
+        sum_mod4 == 0 && self.code().contains(&bits[..n])
     }
 
     /// Encodes `(code_msg, parity_bits)` into its canonical coset representative
@@ -290,7 +300,22 @@ impl LatticeB {
         }
         validate_bit_words(parity_bits, parity_dim)?;
 
-        let mut c = [0u32; STACK_MAX_DIM];
+        match n {
+            0..=32 => self.encode_coset_with::<32>(code_msg, parity_bits, out),
+            33..=64 => self.encode_coset_with::<64>(code_msg, parity_bits, out),
+            65..=256 => self.encode_coset_with::<256>(code_msg, parity_bits, out),
+            _ => self.encode_coset_with::<STACK_MAX_DIM>(code_msg, parity_bits, out),
+        }
+    }
+
+    fn encode_coset_with<const N: usize>(
+        &self,
+        code_msg: &[u64],
+        parity_bits: &[u64],
+        out: &mut [i64],
+    ) -> Result<(), CodecError> {
+        let n = self.dim();
+        let mut c = [0u32; N];
         self.code().encode_into(code_msg, &mut c[..n])?;
 
         let weight: u32 = c[..n].iter().sum();
@@ -348,8 +373,24 @@ impl LatticeB {
             });
         }
 
+        match n {
+            0..=32 => self.extract_coset_with::<32>(point, code_msg_out, parity_bits_out),
+            33..=64 => self.extract_coset_with::<64>(point, code_msg_out, parity_bits_out),
+            65..=256 => self.extract_coset_with::<256>(point, code_msg_out, parity_bits_out),
+            _ => self.extract_coset_with::<STACK_MAX_DIM>(point, code_msg_out, parity_bits_out),
+        }
+    }
+
+    fn extract_coset_with<const N: usize>(
+        &self,
+        point: &[i64],
+        code_msg_out: &mut [u64],
+        parity_bits_out: &mut [u64],
+    ) -> Result<(), CodecError> {
+        let n = self.dim();
+        let code_words = code_msg_out.len();
         let mut sum_mod4 = 0u64;
-        let mut bits = [0u32; STACK_MAX_DIM];
+        let mut bits = [0u32; N];
         for (&coord, bit_slot) in point.iter().zip(&mut bits[..n]) {
             let r_t = (coord & 3).unsigned_abs();
             sum_mod4 = (sum_mod4 + r_t) & 3;
@@ -394,29 +435,51 @@ impl LatticeB {
     }
 
     /// Exact maximum-likelihood nearest-point decode via Gray codeword sweep
-    /// and exact per-codeword mod-4 Wagner projection.
+    /// and fused single-pass mod-4 Wagner projection.
     fn nearest_ml(&self, x: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
         let n = self.dim();
-        let k = self.code().dimension();
         debug_assert!(n <= STACK_MAX_DIM);
+        match n {
+            0..=32 => self.nearest_ml_with::<32>(x, out),
+            33..=64 => self.nearest_ml_with::<64>(x, out),
+            65..=256 => self.nearest_ml_with::<256>(x, out),
+            _ => self.nearest_ml_with::<STACK_MAX_DIM>(x, out),
+        }
+    }
 
-        let mut w_cost = [[0.0_f64; 4]; STACK_MAX_DIM];
-        let mut delta = [[0.0_f64; 2]; STACK_MAX_DIM];
-        let mut best_p = [[0u8; 2]; STACK_MAX_DIM];
-        for (((&xi, coord_costs), coord_best_p), coord_delta) in x
+    fn nearest_ml_with<const N: usize>(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+    ) -> Result<(), DecodeError> {
+        let n = self.dim();
+        let k = self.code().dimension();
+
+        let mut min_w = [[0.0_f64; 2]; N];
+        let mut delta = [[0.0_f64; 2]; N];
+        let mut best_p = [[0u8; 2]; N];
+        let mut best_cand = [[0i64; 2]; N];
+        for ((((&xi, mw_slot), bp_slot), dl_slot), cand_slot) in x
             .iter()
-            .zip(&mut w_cost[..n])
+            .zip(&mut min_w[..n])
             .zip(&mut best_p[..n])
             .zip(&mut delta[..n])
+            .zip(&mut best_cand[..n])
         {
-            let (_, w) = mod4_coord_table(xi, self.zq4)?;
-            *coord_costs = w;
-            *coord_best_p = [u8::from(w[2] < w[0]), u8::from(w[3] < w[1])];
-            *coord_delta = [(w[2] - w[0]).abs(), (w[3] - w[1]).abs()];
+            let (x_cand, w) = mod4_coord_table(xi, self.zq4)?;
+            let p0 = u8::from(w[2] < w[0]);
+            let p1 = u8::from(w[3] < w[1]);
+            let i0 = 2 * usize::from(p0);
+            let i1 = 1 + 2 * usize::from(p1);
+            *bp_slot = [p0, p1];
+            *mw_slot = [w[i0], w[i1]];
+            *dl_slot = [(w[2] - w[0]).abs(), (w[3] - w[1]).abs()];
+            *cand_slot = [x_cand[i0], x_cand[i1]];
         }
 
-        let mut cw = [0u8; STACK_MAX_DIM];
-        let mut best_cost = eval_codeword_cost(&cw[..n], &w_cost[..n], &best_p[..n], &delta[..n]);
+        let mut cw = [0u8; N];
+        let mut best_cost =
+            eval_codeword_cost_fused(&cw[..n], &min_w[..n], &best_p[..n], &delta[..n]);
         let mut best_message = 0u64;
 
         let generator = self.code().generator();
@@ -425,7 +488,7 @@ impl LatticeB {
             let row = usize::try_from(step.trailing_zeros()).expect("k <= 20 fits usize");
             xor_row_u8(generator, row, &mut cw[..n]);
             let message = step ^ (step >> 1);
-            let cost = eval_codeword_cost(&cw[..n], &w_cost[..n], &best_p[..n], &delta[..n]);
+            let cost = eval_codeword_cost_fused(&cw[..n], &min_w[..n], &best_p[..n], &delta[..n]);
             let wins = match cost.total_cmp(&best_cost) {
                 core::cmp::Ordering::Less => true,
                 core::cmp::Ordering::Equal => message < best_message,
@@ -448,14 +511,16 @@ impl LatticeB {
             |i, b| best_p[i][usize::from(b)],
             |i, b| delta[i][usize::from(b)],
         );
-        write_projected_point(
-            x,
-            &cw[..n],
-            flip_idx,
-            self.zq4,
-            |i, b| best_p[i][usize::from(b)],
-            out,
-        )
+        for ((&b, cand), slot) in cw[..n].iter().zip(&best_cand[..n]).zip(out.iter_mut()) {
+            *slot = cand[usize::from(b)];
+        }
+        if let Some(fi) = flip_idx {
+            let (x_cand, _) = mod4_coord_table(x[fi], self.zq4)?;
+            let b = cw[fi];
+            let p_flipped = best_p[fi][usize::from(b)] ^ 1;
+            out[fi] = x_cand[usize::from(b) + 2 * usize::from(p_flipped)];
+        }
+        Ok(())
     }
 
     /// Bounded-distance two-stage decode: Stage 1 Construction A decision,
@@ -468,13 +533,26 @@ impl LatticeB {
     ) -> Result<(), DecodeError> {
         let n = self.dim();
         debug_assert!(n <= STACK_MAX_DIM);
+        match n {
+            0..=32 => self.nearest_two_stage_with::<32>(x, out, scratch),
+            33..=64 => self.nearest_two_stage_with::<64>(x, out, scratch),
+            _ => self.nearest_two_stage_with::<256>(x, out, scratch),
+        }
+    }
 
-        let mut a_pt = [0i64; STACK_MAX_DIM];
+    fn nearest_two_stage_with<const N: usize>(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        let n = self.dim();
+        let mut a_pt = [0i64; N];
         self.stage_a.nearest(x, &mut a_pt[..n], scratch)?;
 
-        let mut cw = [0u8; STACK_MAX_DIM];
-        let mut best_p = [0u8; STACK_MAX_DIM];
-        let mut delta = [0.0_f64; STACK_MAX_DIM];
+        let mut cw = [0u8; N];
+        let mut best_p = [0u8; N];
+        let mut delta = [0.0_f64; N];
         for (((&xi, &ai), cw_slot), (bp_slot, delta_slot)) in x
             .iter()
             .zip(&a_pt[..n])
@@ -591,27 +669,35 @@ fn resolve_flip(
     if par == req { None } else { Some(flip_idx) }
 }
 
-/// Sums per-coordinate squared Euclidean errors in ascending coordinate order.
-fn eval_codeword_cost(
+/// Computes codeword squared Euclidean cost and mod-4 parity flip penalty in
+/// a single pass over coordinates.
+#[inline]
+fn eval_codeword_cost_fused(
     cw: &[u8],
-    w_cost: &[[f64; 4]],
+    min_w: &[[f64; 2]],
     best_p: &[[u8; 2]],
     delta: &[[f64; 2]],
 ) -> f64 {
-    let flip_idx = resolve_flip(
-        cw,
-        |i, b| best_p[i][usize::from(b)],
-        |i, b| delta[i][usize::from(b)],
-    );
+    let mut hw = 0usize;
+    let mut par = 0u8;
+    let mut best_delta = f64::INFINITY;
     let mut total = 0.0_f64;
-    for (i, (&b, w)) in cw.iter().zip(w_cost).enumerate() {
-        let mut p_i = best_p[i][usize::from(b)];
-        if flip_idx == Some(i) {
-            p_i ^= 1;
+    for ((&b, mw), (bp, dl)) in cw.iter().zip(min_w).zip(best_p.iter().zip(delta)) {
+        let bi = usize::from(b);
+        hw += bi;
+        par ^= bp[bi];
+        let d = dl[bi];
+        if d < best_delta {
+            best_delta = d;
         }
-        total += w[usize::from(b) + 2 * usize::from(p_i)];
+        total += mw[bi];
     }
-    total
+    let req = u8::from(((hw / 2) & 1) != 0);
+    if par == req {
+        total
+    } else {
+        total + best_delta
+    }
 }
 
 /// Writes the nearest lattice point for a selected codeword `cw` and optional

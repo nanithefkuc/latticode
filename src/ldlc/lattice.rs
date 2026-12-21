@@ -570,14 +570,33 @@ impl LdlcLattice {
                 ));
             }
         }
-        // Pass 1: validate every row product fits in `i64` before touching `out_b`.
-        for row in 0..self.dim {
-            let _ = finite_round_to_i64(self.row_dot(row, x), row)?;
+        match self.dim {
+            0..=64 => self.round_integers_staged::<64>(x, out_b),
+            65..=256 => self.round_integers_staged::<256>(x, out_b),
+            257..=1024 => self.round_integers_staged::<1024>(x, out_b),
+            _ => {
+                // Zero-allocation transactional fallback above the stack staging limit.
+                for row in 0..self.dim {
+                    let _ = finite_round_to_i64(self.row_dot(row, x), row)?;
+                }
+                for (row, dst) in out_b.iter_mut().enumerate() {
+                    *dst = finite_round_to_i64(self.row_dot(row, x), row)?;
+                }
+                Ok(())
+            }
         }
-        // Pass 2: commit rounded coordinates.
-        for (row, dst) in out_b.iter_mut().enumerate() {
-            *dst = finite_round_to_i64(self.row_dot(row, x), row)?;
+    }
+
+    fn round_integers_staged<const N: usize>(
+        &self,
+        x: &[f64],
+        out_b: &mut [i64],
+    ) -> Result<(), CodecError> {
+        let mut staged = [0i64; N];
+        for (row, slot) in staged[..self.dim].iter_mut().enumerate() {
+            *slot = finite_round_to_i64(self.row_dot(row, x), row)?;
         }
+        out_b.copy_from_slice(&staged[..self.dim]);
         Ok(())
     }
 

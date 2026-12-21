@@ -351,8 +351,20 @@ impl LatticeD {
             }
         }
 
+        match n {
+            0..=32 => self.encode_coset_with::<32>(level_messages, out),
+            33..=64 => self.encode_coset_with::<64>(level_messages, out),
+            65..=256 => self.encode_coset_with::<256>(level_messages, out),
+            _ => self.encode_coset_with::<BINARY_MAX_LENGTH>(level_messages, out),
+        }
+        Ok(())
+    }
+
+    fn encode_coset_with<const N: usize>(&self, level_messages: &[&[u64]], out: &mut [i64]) {
+        let a = self.codes.len();
+        let n = self.dim;
         let mask = (1u32 << a) - 1;
-        let mut acc = [0u32; BINARY_MAX_LENGTH];
+        let mut acc = [0u32; N];
         for (j, msg) in level_messages.iter().enumerate() {
             let u_word = msg.first().copied().unwrap_or(0);
             self.accumulate_nested_level(j, u_word, &mut acc[..n], mask);
@@ -360,7 +372,6 @@ impl LatticeD {
         for (dst, &val) in out.iter_mut().zip(&acc[..n]) {
             *dst = i64::from(val);
         }
-        Ok(())
     }
 
     /// Extracts the `a` nested-basis level messages of `point ∈ Λ_D` modulo
@@ -443,11 +454,20 @@ impl LatticeD {
     /// Peels `point` level-by-level modulo `2^a`, writing nested-basis message
     /// words into `staged_out[..a]`. Returns `false` if any level fails `C_j`.
     fn peel_cosets(&self, point: &[i64], staged_out: &mut [u64]) -> bool {
+        match self.dim {
+            0..=32 => self.peel_cosets_with::<32>(point, staged_out),
+            33..=64 => self.peel_cosets_with::<64>(point, staged_out),
+            65..=256 => self.peel_cosets_with::<256>(point, staged_out),
+            _ => self.peel_cosets_with::<BINARY_MAX_LENGTH>(point, staged_out),
+        }
+    }
+
+    fn peel_cosets_with<const N: usize>(&self, point: &[i64], staged_out: &mut [u64]) -> bool {
         let n = self.dim;
         let a = self.codes.len();
         let mask = (1u32 << a) - 1;
-        let mut acc = [0u32; BINARY_MAX_LENGTH];
-        let mut residual = [0u32; BINARY_MAX_LENGTH];
+        let mut acc = [0u32; N];
+        let mut residual = [0u32; N];
 
         for (j, code) in self.codes.iter().enumerate() {
             for (slot, (&coord, &offset)) in
@@ -466,18 +486,8 @@ impl LatticeD {
         }
         true
     }
-}
 
-impl Quantizer for LatticeD {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn scale(&self) -> i64 {
-        1
-    }
-
-    fn nearest(
+    fn nearest_with<const N: usize>(
         &self,
         x: &[f64],
         out: &mut [i64],
@@ -485,13 +495,11 @@ impl Quantizer for LatticeD {
     ) -> Result<(), DecodeError> {
         let n = self.dim;
         let a = self.codes.len();
-        super::validate_quantizer_io(x, out, n)?;
-
         let mask = (1u32 << a) - 1;
-        let mut acc = [0u32; BINARY_MAX_LENGTH];
-        let mut stage_target = [0.0f64; BINARY_MAX_LENGTH];
-        let mut stage_point = [0i64; BINARY_MAX_LENGTH];
-        let mut cw = [0u32; BINARY_MAX_LENGTH];
+        let mut acc = [0u32; N];
+        let mut stage_target = [0.0f64; N];
+        let mut stage_point = [0i64; N];
+        let mut cw = [0u32; N];
 
         for (j, code) in self.codes.iter().enumerate() {
             let inv_2j = inv_pow2(j);
@@ -522,9 +530,47 @@ impl Quantizer for LatticeD {
     }
 }
 
+impl Quantizer for LatticeD {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn scale(&self) -> i64 {
+        1
+    }
+
+    fn nearest(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        let n = self.dim;
+        super::validate_quantizer_io(x, out, n)?;
+        match n {
+            0..=32 => self.nearest_with::<32>(x, out, scratch),
+            33..=64 => self.nearest_with::<64>(x, out, scratch),
+            65..=256 => self.nearest_with::<256>(x, out, scratch),
+            _ => self.nearest_with::<BINARY_MAX_LENGTH>(x, out, scratch),
+        }
+    }
+}
+
 /// Verifies `C_j ⊆ C_{j+1}` for every adjacent pair in `codes`.
 fn verify_nested_chain(codes: &[BinaryCode], dim: usize) -> Result<(), ConfigError> {
-    let mut bits = [0u32; BINARY_MAX_LENGTH];
+    match dim {
+        0..=32 => verify_nested_chain_with::<32>(codes, dim),
+        33..=64 => verify_nested_chain_with::<64>(codes, dim),
+        65..=256 => verify_nested_chain_with::<256>(codes, dim),
+        _ => verify_nested_chain_with::<BINARY_MAX_LENGTH>(codes, dim),
+    }
+}
+
+fn verify_nested_chain_with<const N: usize>(
+    codes: &[BinaryCode],
+    dim: usize,
+) -> Result<(), ConfigError> {
+    let mut bits = [0u32; N];
     for j in 0..codes.len() - 1 {
         let generator = codes[j].generator();
         for r in 0..generator.rows() {

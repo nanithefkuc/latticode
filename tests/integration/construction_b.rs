@@ -712,3 +712,42 @@ fn coset_bijection_and_contains_preserve_outputs_on_errors() {
     assert_eq!(dirty_msg, [0xDEAD_BEEF]);
     assert_eq!(dirty_par, [0xCAFE_BABE]);
 }
+
+#[test]
+fn sized_stack_buckets_cover_all_dimensions() {
+    for n in [64usize, 128, 300] {
+        let lat = LatticeB::new(BinaryCode::zero(n).unwrap()).unwrap();
+        let target = vec![0.25_f64; n];
+        let mut out = vec![0i64; n];
+        let mut scratch = Scratch::new(n);
+        lat.nearest(&target, &mut out, &mut scratch).unwrap();
+        assert!(lat.contains(&out).unwrap());
+
+        let words = (n - 1).div_ceil(64);
+        let parity = vec![1u64; words];
+        let mut rep = vec![0i64; n];
+        lat.encode_coset_into(&[], &parity, &mut rep).unwrap();
+        assert!(lat.contains(&rep).unwrap());
+        let mut dec_parity = vec![0u64; words];
+        lat.extract_coset_into(&rep, &mut [], &mut dec_parity)
+            .unwrap();
+        assert_eq!(dec_parity, parity);
+    }
+
+    // Exercise two-stage bucket arms at n = 64 (SPC) and n = 128 (RM(2, 7) Plotkin).
+    let spc64 = LatticeB::new(BinaryCode::single_parity_check(64).unwrap()).unwrap();
+    assert!(!spc64.is_maximum_likelihood());
+    let mut out64 = [0i64; 64];
+    let mut scratch = Scratch::new(128);
+    spc64
+        .nearest(&[0.3_f64; 64], &mut out64, &mut scratch)
+        .unwrap();
+    assert!(spc64.contains(&out64).unwrap());
+
+    let rm27 = LatticeB::new(BinaryCode::reed_muller(2, 7).unwrap()).unwrap();
+    assert!(!rm27.is_maximum_likelihood());
+    let mut out128 = [0i64; 128];
+    rm27.nearest(&[0.3_f64; 128], &mut out128, &mut scratch)
+        .unwrap();
+    assert!(rm27.contains(&out128).unwrap());
+}

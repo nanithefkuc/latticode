@@ -450,6 +450,9 @@ fn steady_state_wagner_plotkin_and_message_decode_allocate_nothing() {
     let spc16 = BinaryCode::single_parity_check(16).unwrap();
     let full8 = BinaryCode::full(8).unwrap();
     let rm25 = BinaryCode::reed_muller(2, 5).unwrap();
+    assert_eq!(rm25.strategy(), latticode::Strategy::Plotkin);
+    let rm14 = BinaryCode::reed_muller(1, 4).unwrap();
+    let rm18 = BinaryCode::reed_muller(1, 8).unwrap();
 
     let mut costs_8 = vec![0.25_f64; 16];
     let mut costs_16 = vec![0.25_f64; 32];
@@ -463,6 +466,11 @@ fn steady_state_wagner_plotkin_and_message_decode_allocate_nothing() {
     let mut out_8 = [0u32; 8];
     let mut out_16 = [0u32; 16];
     let mut out_32 = [0u32; 32];
+    let mut out_256 = [0u32; 256];
+    let mut costs_256 = vec![0.25_f64; 512];
+    for t in 0..256 {
+        costs_256[2 * t + 1] = if t % 5 == 0 { 0.1 } else { 0.9 };
+    }
 
     let msg_rm = [0b1011_0100_1101_0010u64];
     rm25.encode_into(&msg_rm, &mut out_32).unwrap();
@@ -479,6 +487,8 @@ fn steady_state_wagner_plotkin_and_message_decode_allocate_nothing() {
 
     full8.decode_costs(&costs_8, &mut out_8).unwrap();
     spc16.decode_costs(&costs_16, &mut out_16).unwrap();
+    rm14.decode_costs(&costs_16, &mut out_16).unwrap();
+    rm18.decode_costs(&costs_256, &mut out_256).unwrap();
     rm25.decode_costs(&costs_32, &mut out_32).unwrap();
     rm25.decode_message_into(&out_32, &mut msg_out).unwrap();
     assert_eq!(msg_out, msg_rm);
@@ -487,6 +497,8 @@ fn steady_state_wagner_plotkin_and_message_decode_allocate_nothing() {
         for _ in 0..50 {
             full8.decode_costs(&costs_8, &mut out_8).unwrap();
             spc16.decode_costs(&costs_16, &mut out_16).unwrap();
+            rm14.decode_costs(&costs_16, &mut out_16).unwrap();
+            rm18.decode_costs(&costs_256, &mut out_256).unwrap();
             rm25.decode_costs(&costs_32, &mut out_32).unwrap();
             rm25.decode_message_into(&out_32, &mut msg_out).unwrap();
             assert_eq!(

@@ -275,10 +275,104 @@ pub(crate) fn wagner(
     Ok(())
 }
 
+/// Exact maximum-likelihood decode for `RM(1, m)` via an in-place Fast
+/// Walsh–Hadamard Transform.
+///
+/// Matches the frozen `RM(1, m)` generator convention (`row 0` all-ones,
+/// `row i` bit `i - 1` of coordinate `t`), so codeword bits satisfy
+/// `c(t) = a_0 ^ popcount(u & t) mod 2` for message `msg = 2*u + a_0`.
+/// Ties keep the codeword of the smallest message index.
+///
+/// Uses sized stack buckets bounded by `BINARY_MAX_LENGTH` (`1024`) with zero
+/// heap allocation.
+///
+/// # Errors
+///
+/// - [`DecodeError::LengthMismatch`] when `costs` is not `2 · n` or `out` is
+///   not `n`.
+/// - [`DecodeError::NonFinite`] when any cost is `NaN` or infinite.
+/// - [`DecodeError::CoordinateOutOfRange`] when any cost difference or
+///   worst-case sum could overflow `f64`.
+///
+/// A rejected call leaves `out` untouched.
+pub(crate) fn rm1_fwht(m: u32, costs: &[f64], out: &mut [u32]) -> Result<(), DecodeError> {
+    let n = 1usize << m;
+    validate(costs, out, n)?;
+    match n {
+        0..=32 => rm1_fwht_with::<32>(n, costs, out),
+        33..=64 => rm1_fwht_with::<64>(n, costs, out),
+        65..=256 => rm1_fwht_with::<256>(n, costs, out),
+        _ => rm1_fwht_with::<{ super::BINARY_MAX_LENGTH }>(n, costs, out),
+    }
+}
+
+fn rm1_fwht_with<const N: usize>(
+    n: usize,
+    costs: &[f64],
+    out: &mut [u32],
+) -> Result<(), DecodeError> {
+    let mut work = [0.0_f64; N];
+    let mut worst_abs_sum = 0.0_f64;
+    let mut worst_diff_sum = 0.0_f64;
+    for (t, slot) in work[..n].iter_mut().enumerate() {
+        let c0 = costs[2 * t];
+        let c1 = costs[2 * t + 1];
+        let a0 = c0.abs();
+        let a1 = c1.abs();
+        worst_abs_sum += a0.max(a1);
+        if !worst_abs_sum.is_finite() {
+            let index = if a1 > a0 { 2 * t + 1 } else { 2 * t };
+            return Err(DecodeError::CoordinateOutOfRange { index });
+        }
+        let diff = c1 - c0;
+        if !diff.is_finite() {
+            return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
+        }
+        worst_diff_sum += diff.abs();
+        if !worst_diff_sum.is_finite() {
+            return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
+        }
+        *slot = diff;
+    }
+
+    let spectrum = &mut work[..n];
+    let mut step = 1usize;
+    while step < n {
+        for chunk in spectrum.chunks_exact_mut(step * 2) {
+            let (lo, hi) = chunk.split_at_mut(step);
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let x = *a;
+                let y = *b;
+                *a = x + y;
+                *b = x - y;
+            }
+        }
+        step *= 2;
+    }
+
+    // Iterate `u` ascending so strict `>` keeps the smallest message index `2*u + a_0`.
+    let mut best_mag = -1.0_f64;
+    let mut best_u = 0usize;
+    let mut best_a0 = 0u32;
+    for (u, &val) in spectrum.iter().enumerate() {
+        let mag = val.abs();
+        if mag > best_mag {
+            best_mag = mag;
+            best_u = u;
+            best_a0 = u32::from(val < 0.0);
+        }
+    }
+
+    for (t, slot) in out.iter_mut().enumerate() {
+        *slot = best_a0 ^ ((t & best_u).count_ones() & 1);
+    }
+    Ok(())
+}
+
 /// Recursive soft min-sum Plotkin `(u | u ^ v)` decoder for `RM(r, m)`.
 ///
-/// Uses fixed stack workspaces bounded by `1 << 10 = 1024` coordinates (`16 KiB`
-/// total), zero heap allocation, and deterministic `K4`-compliant arithmetic.
+/// Uses sized stack workspaces bounded by `1 << 10 = 1024` coordinates, zero
+/// heap allocation, and deterministic `K4`-compliant arithmetic.
 ///
 /// # Errors
 ///
@@ -292,10 +386,24 @@ pub(crate) fn wagner(
 pub(crate) fn plotkin(r: u32, m: u32, costs: &[f64], out: &mut [u32]) -> Result<(), DecodeError> {
     let n = 1usize << m;
     validate(costs, out, n)?;
+    match n {
+        0..=32 => plotkin_with::<32>(r, m, n, costs, out),
+        33..=64 => plotkin_with::<64>(r, m, n, costs, out),
+        65..=256 => plotkin_with::<256>(r, m, n, costs, out),
+        _ => plotkin_with::<{ super::BINARY_MAX_LENGTH }>(r, m, n, costs, out),
+    }
+}
 
-    let mut llr = [0.0_f64; super::BINARY_MAX_LENGTH];
+fn plotkin_with<const N: usize>(
+    r: u32,
+    m: u32,
+    n: usize,
+    costs: &[f64],
+    out: &mut [u32],
+) -> Result<(), DecodeError> {
+    let mut llr = [0.0_f64; N];
     let mut worst_abs_sum = 0.0_f64;
-    for t in 0..n {
+    for (t, slot) in llr[..n].iter_mut().enumerate() {
         let diff = costs[2 * t + 1] - costs[2 * t];
         if !diff.is_finite() {
             return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
@@ -304,10 +412,10 @@ pub(crate) fn plotkin(r: u32, m: u32, costs: &[f64], out: &mut [u32]) -> Result<
         if !worst_abs_sum.is_finite() {
             return Err(DecodeError::CoordinateOutOfRange { index: 2 * t });
         }
-        llr[t] = diff;
+        *slot = diff;
     }
 
-    let mut work = [0.0_f64; super::BINARY_MAX_LENGTH];
+    let mut work = [0.0_f64; N];
     plotkin_rec(r, m, &llr[..n], &mut work[..n], out);
     Ok(())
 }

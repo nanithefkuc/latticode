@@ -17,6 +17,9 @@ fn bench_binary_code(c: &mut Criterion) {
     let ext4_syndrome = BinaryCode::extended_hamming(4).unwrap();
     let spc16 = BinaryCode::single_parity_check(16).unwrap();
     let rm25 = BinaryCode::reed_muller(2, 5).unwrap();
+    let rm25_exhaustive = rm25.clone().with_strategy_exhaustive().unwrap();
+    let rm14 = BinaryCode::reed_muller(1, 4).unwrap();
+    let rm18 = BinaryCode::reed_muller(1, 8).unwrap();
 
     let message = [0b1011u64];
     let mut codeword = vec![0u32; ext3_syndrome.length()];
@@ -30,9 +33,13 @@ fn bench_binary_code(c: &mut Criterion) {
     let costs_32: Vec<f64> = (0..64)
         .map(|i| f64::from((i * 3 + 2) % 11) / 16.0)
         .collect();
+    let costs_256: Vec<f64> = (0..512)
+        .map(|i| f64::from((i * 7 + 5) % 13) / 16.0)
+        .collect();
     let mut decoded_8 = vec![0u32; 8];
     let mut decoded_16 = vec![0u32; 16];
     let mut decoded_32 = vec![0u32; 32];
+    let mut decoded_256 = vec![0u32; 256];
     let mut msg_out = [0u64; 1];
 
     group.bench_function("encode_ext_hamming_3", |b| {
@@ -79,9 +86,32 @@ fn bench_binary_code(c: &mut Criterion) {
         });
     });
 
+    // `BinaryCode::reed_muller(2, 5)` defaults to `Strategy::Plotkin`.
     group.bench_function("decode_plotkin_rm2_5", |b| {
         b.iter(|| {
             rm25.decode_costs(black_box(&costs_32), black_box(&mut decoded_32))
+                .unwrap();
+        });
+    });
+
+    group.bench_function("decode_exhaustive_rm2_5", |b| {
+        b.iter(|| {
+            rm25_exhaustive
+                .decode_costs(black_box(&costs_32), black_box(&mut decoded_32))
+                .unwrap();
+        });
+    });
+
+    group.bench_function("decode_rm1_4", |b| {
+        b.iter(|| {
+            rm14.decode_costs(black_box(&costs_16), black_box(&mut decoded_16))
+                .unwrap();
+        });
+    });
+
+    group.bench_function("decode_rm1_8", |b| {
+        b.iter(|| {
+            rm18.decode_costs(black_box(&costs_256), black_box(&mut decoded_256))
                 .unwrap();
         });
     });
@@ -403,6 +433,8 @@ fn bench_ldlc(c: &mut Criterion) {
     let mut dither = [0.0_f64; 100];
     let mut tx = [0.0_f64; 100];
     let mut out_syms = [0_i64; 100];
+    let mut round_b = [0_i64; 100];
+    tri.encode_lattice_into(&b_vec, &mut x_out).unwrap();
     modem
         .dither_into(&mut stream, &mut dither, &mut scratch)
         .unwrap();
@@ -413,6 +445,14 @@ fn bench_ldlc(c: &mut Criterion) {
     group.bench_function("tri_encode_n100_d5", |b| {
         b.iter(|| {
             tri.encode_lattice_into(black_box(&b_vec), black_box(&mut x_out))
+                .unwrap();
+        });
+    });
+
+    group.bench_function("round_integers_n100_d5", |b| {
+        b.iter(|| {
+            tri.as_lattice()
+                .round_integers_into(black_box(&x_out), black_box(&mut round_b))
                 .unwrap();
         });
     });
