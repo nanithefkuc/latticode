@@ -768,6 +768,7 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
     }
 
     /// Computes exact coset leader into `out` (length already verified as `dim`).
+    #[allow(clippy::cast_possible_truncation)]
     fn leader_onto(&self, message: u128, out: &mut [f64]) -> Result<(), CodecError> {
         if message >= self.codebook {
             return Err(CodecError::CosetIndexOutOfRange {
@@ -776,19 +777,27 @@ impl<Q: Quantizer> VoronoiCodec<Q> {
             });
         }
         let modulus_u128 = u128::from(self.modulus.unsigned_abs());
+        debug_assert!(modulus_u128.is_power_of_two());
+        let mask = modulus_u128 - 1;
+        let shift = modulus_u128.trailing_zeros();
         let matrix = self.basis.numerator().as_matrix();
-        let scale_f = self.scale as f64;
+        // `self.scale` is a validated positive power of two, so multiplication by its
+        // reciprocal is exact in binary64.
+        let inv_scale = 1.0 / (self.scale as f64);
         for (col, dst) in out.iter_mut().enumerate() {
             let mut rest = message;
             let mut acc = 0i128;
             for row in 0..self.dim {
-                let digit = i128::from(i64::try_from(rest % modulus_u128).expect("digit fits i64"));
-                rest /= modulus_u128;
+                if rest == 0 {
+                    break;
+                }
+                let digit = i128::from((rest & mask) as i64);
+                rest >>= shift;
                 if digit != 0 {
                     acc += digit * i128::from(matrix.get(row, col));
                 }
             }
-            *dst = acc as f64 / scale_f;
+            *dst = (acc as f64) * inv_scale;
         }
         Ok(())
     }

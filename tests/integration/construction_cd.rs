@@ -799,6 +799,28 @@ fn coset_encode_length_and_bit_guards() {
 }
 
 #[test]
+fn sized_stack_buckets_cover_all_dimensions() {
+    for n in [64usize, 128, 300] {
+        let c = ConstellationC::new(vec![BinaryCode::zero(n).unwrap()]).unwrap();
+        let d = LatticeD::new(vec![BinaryCode::zero(n).unwrap()]).unwrap();
+        let target = vec![0.2_f64; n];
+        let mut out = vec![0i64; n];
+        let mut scratch = Scratch::new(n);
+        c.nearest(&target, &mut out, &mut scratch).unwrap();
+        assert!(c.contains(&out).unwrap());
+        d.nearest(&target, &mut out, &mut scratch).unwrap();
+        assert!(d.contains(&out).unwrap());
+
+        let mut rep = vec![0i64; n];
+        c.encode_coset_into(&[&[]], &mut rep).unwrap();
+        let mut empty = [];
+        c.extract_coset_into(&rep, &mut [&mut empty]).unwrap();
+        d.encode_coset_into(&[&[]], &mut rep).unwrap();
+        d.extract_coset_into(&rep, &mut [&mut empty]).unwrap();
+    }
+}
+
+#[test]
 fn coset_extract_length_guards() {
     let rep4 = BinaryCode::repetition(4).unwrap();
     let spc4 = BinaryCode::single_parity_check(4).unwrap();

@@ -35,9 +35,9 @@ lattica = { version = "1.3.0", default-features = false }
 # Quantizer seam, Construction A soft-decision decoder, mod-Lambda shaping, Scaled.
 lattica-engine = { version = "0.1.0", default-features = false }
 # GF(2) dense bit-matrix storage and PLE elimination.
-gfm = { version = "2.2.3", default-features = false, features = ["std"] }
+gfm = { version = "2.3.0", default-features = false, features = ["std"] }
 # Optional sparse Tanner graph topology and deterministic RNG for `ldlc`.
-fgraph = { version = "0.1.0", default-features = false, optional = true }
+fgraph = { version = "0.1.1", default-features = false, optional = true }
 # Optional continuous Gaussian-mixture belief propagation for `ldlc`.
 bp-engine = { version = "0.1.1", default-features = false, features = ["continuous"], optional = true }
 

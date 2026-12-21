@@ -202,14 +202,24 @@ impl ConstellationC {
             }
             .into());
         }
-        let mut bits = [0u32; BINARY_MAX_LENGTH];
+        match n {
+            0..=32 => Ok(self.contains_with::<32>(x)),
+            33..=64 => Ok(self.contains_with::<64>(x)),
+            65..=256 => Ok(self.contains_with::<256>(x)),
+            _ => Ok(self.contains_with::<BINARY_MAX_LENGTH>(x)),
+        }
+    }
+
+    fn contains_with<const N: usize>(&self, x: &[i64]) -> bool {
+        let n = self.dim;
+        let mut bits = [0u32; N];
         for (j, code) in self.codes.iter().enumerate() {
             extract_bit_plane(x, j, &mut bits[..n]);
             if !code.contains(&bits[..n]) {
-                return Ok(false);
+                return false;
             }
         }
-        Ok(true)
+        true
     }
 
     /// Encodes `a` level messages into a canonical non-negative coset
@@ -244,8 +254,22 @@ impl ConstellationC {
                 got: out.len(),
             });
         }
-        let mut acc = [0u32; BINARY_MAX_LENGTH];
-        let mut cw = [0u32; BINARY_MAX_LENGTH];
+        match n {
+            0..=32 => self.encode_coset_with::<32>(level_messages, out),
+            33..=64 => self.encode_coset_with::<64>(level_messages, out),
+            65..=256 => self.encode_coset_with::<256>(level_messages, out),
+            _ => self.encode_coset_with::<BINARY_MAX_LENGTH>(level_messages, out),
+        }
+    }
+
+    fn encode_coset_with<const N: usize>(
+        &self,
+        level_messages: &[&[u64]],
+        out: &mut [i64],
+    ) -> Result<(), CodecError> {
+        let n = self.dim;
+        let mut acc = [0u32; N];
+        let mut cw = [0u32; N];
         for (j, (&msg, code)) in level_messages.iter().zip(&self.codes).enumerate() {
             code.encode_into(msg, &mut cw[..n])?;
             for (slot, &bit) in acc[..n].iter_mut().zip(&cw[..n]) {
@@ -301,8 +325,22 @@ impl ConstellationC {
             }
         }
 
+        match n {
+            0..=32 => self.extract_coset_with::<32>(point, level_messages_out),
+            33..=64 => self.extract_coset_with::<64>(point, level_messages_out),
+            65..=256 => self.extract_coset_with::<256>(point, level_messages_out),
+            _ => self.extract_coset_with::<BINARY_MAX_LENGTH>(point, level_messages_out),
+        }
+    }
+
+    fn extract_coset_with<const N: usize>(
+        &self,
+        point: &[i64],
+        level_messages_out: &mut [&mut [u64]],
+    ) -> Result<(), CodecError> {
+        let n = self.dim;
         let mut staged = [0u64; super::MAX_LEVELS];
-        let mut cw = [0u32; BINARY_MAX_LENGTH];
+        let mut cw = [0u32; N];
         for (j, code) in self.codes.iter().enumerate() {
             extract_bit_plane(point, j, &mut cw[..n]);
             let words_j = code.dimension().div_ceil(64);
@@ -319,18 +357,8 @@ impl ConstellationC {
         }
         Ok(())
     }
-}
 
-impl Quantizer for ConstellationC {
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn scale(&self) -> i64 {
-        1
-    }
-
-    fn nearest(
+    fn nearest_with<const N: usize>(
         &self,
         x: &[f64],
         out: &mut [i64],
@@ -338,11 +366,9 @@ impl Quantizer for ConstellationC {
     ) -> Result<(), DecodeError> {
         let n = self.dim;
         let a = self.codes.len();
-        super::validate_quantizer_io(x, out, n)?;
-
-        let mut acc = [0u32; BINARY_MAX_LENGTH];
-        let mut stage_target = [0.0f64; BINARY_MAX_LENGTH];
-        let mut stage_point = [0i64; BINARY_MAX_LENGTH];
+        let mut acc = [0u32; N];
+        let mut stage_target = [0.0f64; N];
+        let mut stage_point = [0i64; N];
 
         for (j, code) in self.codes.iter().enumerate() {
             let inv_scale = inv_pow2(j);
@@ -368,6 +394,32 @@ impl Quantizer for ConstellationC {
             *dst = i64::from(centered) + (step << a);
         }
         Ok(())
+    }
+}
+
+impl Quantizer for ConstellationC {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn scale(&self) -> i64 {
+        1
+    }
+
+    fn nearest(
+        &self,
+        x: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        let n = self.dim;
+        super::validate_quantizer_io(x, out, n)?;
+        match n {
+            0..=32 => self.nearest_with::<32>(x, out, scratch),
+            33..=64 => self.nearest_with::<64>(x, out, scratch),
+            65..=256 => self.nearest_with::<256>(x, out, scratch),
+            _ => self.nearest_with::<BINARY_MAX_LENGTH>(x, out, scratch),
+        }
     }
 }
 

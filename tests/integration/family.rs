@@ -768,10 +768,17 @@ fn reed_muller_nesting_strategies_and_plotkin_packing_radius() {
         ConfigError::ParameterTooLarge { value: 64, max: 63 }
     );
 
-    // RM(3, 5) has k = 26 -> Plotkin default; RM(4, 5) -> Wagner default.
+    // RM(2, 4), RM(2, 5), and RM(3, 5) default to Plotkin; RM(4, 5) -> Wagner default.
+    let rm24 = BinaryCode::reed_muller(2, 4).unwrap();
+    assert_eq!(rm24.strategy(), Strategy::Plotkin);
+    assert!(!rm24.is_maximum_likelihood());
     let rm25 = BinaryCode::reed_muller(2, 5).unwrap();
     assert_eq!(rm25.dimension(), 16);
-    assert_eq!(rm25.strategy(), Strategy::Exhaustive);
+    assert_eq!(rm25.strategy(), Strategy::Plotkin);
+    assert!(!rm25.is_maximum_likelihood());
+    let rm25_exh = rm25.clone().with_strategy_exhaustive().unwrap();
+    assert_eq!(rm25_exh.strategy(), Strategy::Exhaustive);
+    assert!(rm25_exh.is_maximum_likelihood());
     let rm35 = BinaryCode::reed_muller(3, 5).unwrap();
     assert_eq!(rm35.dimension(), 26);
     assert_eq!(rm35.strategy(), Strategy::Plotkin);
@@ -955,4 +962,85 @@ fn gains_from_log2_covolume_works_beyond_u128_and_lll_handles_high_dim() {
     let d4 = lattica::named::d_n::<i64>(4).unwrap();
     let g_d4 = nominal_coding_gain(&d4).unwrap().unwrap();
     assert!((g_d4.nominal_coding_gain - 2.0_f64.sqrt()).abs() < 1e-9);
+}
+
+#[test]
+fn rm1_fwht_matches_oracle_ties_and_covers_all_buckets() {
+    // Exact agreement with brute-force oracle for RM(1, 1..=5), including dyadic ties.
+    for m in 1..=5u32 {
+        let code = BinaryCode::reed_muller(1, m).unwrap();
+        assert_eq!(code.strategy(), Strategy::Exhaustive);
+        assert!(code.is_maximum_likelihood());
+        let (k, n) = (code.dimension(), code.length());
+        let words = packed_generator_words(&code);
+        let list = codewords(k, n, &words);
+        let mut rng = CostRng::new(0xF047_0000 | u64::from(m));
+        let mut costs = vec![0.0_f64; 2 * n];
+        let mut out = vec![0_u32; n];
+        for round in 0..8 {
+            for c in &mut costs {
+                *c = f64::from((rng.next_u64() % 17) as u32) / 8.0;
+            }
+            code.decode_costs(&costs, &mut out).unwrap();
+            assert_eq!(out, list[argmin(&list, &costs)], "RM(1,{m}) round {round}");
+        }
+        // All-equal costs (including -0.0) break ties to message 0 (all-zero codeword).
+        code.decode_costs(&vec![0.0; 2 * n], &mut out).unwrap();
+        assert_eq!(out, vec![0; n]);
+        code.decode_costs(&vec![-0.0; 2 * n], &mut out).unwrap();
+        assert_eq!(out, vec![0; n]);
+    }
+
+    // Overflow guards leave `out` untouched.
+    let rm13 = BinaryCode::reed_muller(1, 3).unwrap();
+    let mut guarded = [7u32; 8];
+    let mut bad_abs = [0.0_f64; 16];
+    bad_abs[0] = f64::MAX / 2.0;
+    bad_abs[2] = f64::MAX / 2.0;
+    bad_abs[4] = f64::MAX / 2.0;
+    assert_eq!(
+        rm13.decode_costs(&bad_abs, &mut guarded).unwrap_err(),
+        DecodeError::CoordinateOutOfRange { index: 4 }
+    );
+    assert_eq!(guarded, [7; 8]);
+    let mut bad_diff = [0.0_f64; 16];
+    bad_diff[0] = -f64::MAX * 0.6;
+    bad_diff[1] = f64::MAX * 0.6;
+    assert_eq!(
+        rm13.decode_costs(&bad_diff, &mut guarded).unwrap_err(),
+        DecodeError::CoordinateOutOfRange { index: 0 }
+    );
+    assert_eq!(guarded, [7; 8]);
+
+    let mut bad_diff_sum = [0.0_f64; 16];
+    bad_diff_sum[0] = -f64::MAX * 0.3;
+    bad_diff_sum[1] = f64::MAX * 0.3;
+    bad_diff_sum[2] = -f64::MAX * 0.3;
+    bad_diff_sum[3] = f64::MAX * 0.3;
+    assert_eq!(
+        rm13.decode_costs(&bad_diff_sum, &mut guarded).unwrap_err(),
+        DecodeError::CoordinateOutOfRange { index: 2 }
+    );
+    assert_eq!(guarded, [7; 8]);
+
+    // Verify all stack buckets (n = 64, 256, 1024) for both FWHT and Plotkin.
+    for m in [6u32, 8, 10] {
+        let code = BinaryCode::reed_muller(1, m).unwrap();
+        let n = code.length();
+        let mut expected = vec![0u32; n];
+        code.encode_u128(0b10_1101, &mut expected).unwrap();
+        let mut costs = vec![0.0_f64; 2 * n];
+        for (t, &bit) in expected.iter().enumerate() {
+            costs[2 * t + bit as usize] = 0.0;
+            costs[2 * t + (1 - bit) as usize] = 1.0;
+        }
+        let mut out = vec![0u32; n];
+        code.decode_costs(&costs, &mut out).unwrap();
+        assert_eq!(out, expected, "FWHT RM(1,{m})");
+
+        let plotkin = code.with_strategy_plotkin().unwrap();
+        out.fill(0);
+        plotkin.decode_costs(&costs, &mut out).unwrap();
+        assert_eq!(out, expected, "Plotkin RM(1,{m})");
+    }
 }
